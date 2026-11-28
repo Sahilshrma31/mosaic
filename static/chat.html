@@ -15,11 +15,12 @@
     <a class="logo" href="/"><span class="logo-mark"><span></span><span></span><span></span><span></span></span>Mosaic</a>
     <span class="app-badge" id="data-badge" hidden></span>
     <span class="app-bar-spacer"></span>
-    <a class="pill sm" href="/">How it works</a>
+    <button class="pill sm new-chat" id="new-chat" type="button" title="Start a new conversation">New chat</button>
+    <a class="pill sm app-bar-link" href="/">How it works</a>
   </header>
 
   <div class="app-body">
-    <aside class="app-side">
+    <aside class="app-side" aria-label="About Mosaic">
       <section data-mode="mock" hidden>
         <h4>About this demo</h4>
         <p>Mosaic is answering from a sample student's inbox and Notion workspace, so you can check
@@ -38,40 +39,56 @@
         </ul>
       </section>
       <section>
-        <h4>Try asking</h4>
-        <div class="side-questions">
-          <button class="side-q suggestion" type="button">When is my Razorpay interview?</button>
-          <button class="side-q suggestion" type="button">What's the status of my Swiggy application?</button>
-          <button class="side-q suggestion" type="button">What do I need to submit this week?</button>
-          <button class="side-q suggestion" type="button">Which companies have rejected me?</button>
-          <button class="side-q suggestion" type="button">Is there anything I need to do for my Google application?</button>
-        </div>
+        <h4>What it catches</h4>
+        <ul class="catches">
+          <li><b>Changed deadlines</b><span>Uses the newest mail when a date moves.</span></li>
+          <li><b>Stale tracker</b><span>Flags Notion rows that a reply has overtaken.</span></li>
+          <li><b>Buried mail</b><span>Finds deadlines hidden under promotions.</span></li>
+        </ul>
+      </section>
+      <section id="memory-section" hidden>
+        <h4>What Mosaic remembers</h4>
+        <ul class="memory-list" id="memory-list"></ul>
+        <p class="side-note" id="memory-empty">Nothing yet. Tell Mosaic a preference, like "I prefer backend roles".</p>
       </section>
       <section>
         <h4>Reading an answer</h4>
         <p>Numbered chips like <span class="cite">1</span> link to the email or Notion page a claim
-          came from. "Agent trace" lists every search the agent made.</p>
+          came from. "Steps" lists every search the agent made.</p>
       </section>
     </aside>
 
     <main class="app-main">
-      <div id="messages">
-        <div class="empty" id="empty">
-          <h3>What do you want to know?</h3>
-          <div>Deadlines, interviews, applications. Ask in your own words.</div>
-          <div class="suggestions">
-            <button class="pill sm suggestion" type="button">When is my Razorpay interview?</button>
-            <button class="pill sm suggestion" type="button">What do I need to submit this week?</button>
-            <button class="pill sm suggestion" type="button">Status of my Swiggy application?</button>
-          </div>
+      <div id="messages" role="log" aria-live="polite" aria-label="Conversation"></div>
+      <form id="chat-form" class="composer-wrap">
+        <div class="composer">
+          <textarea id="question" rows="1" placeholder="Ask about deadlines, interviews or applications…" maxlength="1000"
+            aria-label="Your question" required autofocus></textarea>
+          <button class="send" id="send" type="submit" aria-label="Send"></button>
         </div>
-      </div>
-      <form id="chat-form">
-        <input id="question" placeholder="Ask Mosaic anything..." autocomplete="off" maxlength="1000" required autofocus>
-        <button class="pill dark" id="send">Send</button>
+        <p class="composer-note">Enter to send, Shift+Enter for a new line. Answers cite their sources, so check anything important.</p>
       </form>
     </main>
   </div>
+
+  <!-- The welcome screen, cloned into #messages on load and on "New chat". -->
+  <template id="welcome-template">
+    <div class="welcome" id="welcome">
+      <span class="logo-mark big"><span></span><span></span><span></span><span></span></span>
+      <h2>What do you want to know?</h2>
+      <p>Mosaic searches the mail and the Notion workspace, then answers with sources.</p>
+      <div class="starters">
+        <button class="starter suggestion" type="button" data-question="When is my DBMS assignment due?">
+          <span class="starter-kind">Changed deadline</span>When is my DBMS assignment due?</button>
+        <button class="starter suggestion" type="button" data-question="What's the status of my Swiggy application?">
+          <span class="starter-kind">Stale tracker</span>What's the status of my Swiggy application?</button>
+        <button class="starter suggestion" type="button" data-question="Is there anything I need to do for my Google application?">
+          <span class="starter-kind">Buried mail</span>Is there anything I need to do for my Google application?</button>
+        <button class="starter suggestion" type="button" data-question="Give me everything about my Razorpay interview">
+          <span class="starter-kind">Several sources</span>Give me everything about my Razorpay interview</button>
+      </div>
+    </div>
+  </template>
 
   <script type="module" src="/static/chat.js"></script>
 </body>

@@ -29,12 +29,24 @@ interface ProposedAction {
   evidence: { title: string | null; from: string | null; date: string | null; url: string | null } | null;
 }
 
+interface Usage {
+  rounds: number;
+  tool_calls: number;
+  input_tokens: number;
+  output_tokens: number;
+}
+
 interface ChatResponse {
   answer: string;
   sources: Source[];
   plan: string[];
   trace: TraceStep[];
   actions: ProposedAction[];
+  model: string;
+  status: "ok" | "incomplete" | "overloaded" | "timeout" | "limited";
+  usage: Usage;
+  elapsed_ms: number;
+  cached: boolean;
 }
 
 // Progress events from POST /chat/stream (see EventCallback in agent.py), one per SSE message.
@@ -45,23 +57,37 @@ type StreamEvent =
   | ({ type: "answer" } & ChatResponse)
   | { type: "error"; text: string };
 
-type Role = "user" | "bot";
+interface AppConfig {
+  data: "mock" | "live";
+  demo: boolean;
+  today: string | null; // the pinned "today" on sample data, e.g. "2026-10-24"
+}
+
+interface Fact {
+  id: number;
+  fact: string;
+}
 
 /** Look up a required element by id, failing loudly if the HTML and the script drift apart. */
 function byId<T extends HTMLElement>(id: string): T {
   const element = document.getElementById(id);
-  if (!element) throw new Error(`Missing #${id} in index.html`);
+  if (!element) throw new Error(`Missing #${id} in chat.html`);
   return element as T;
 }
 
 const messages = byId<HTMLDivElement>("messages");
 const form = byId<HTMLFormElement>("chat-form");
-const input = byId<HTMLInputElement>("question");
+const input = byId<HTMLTextAreaElement>("question");
 const sendButton = byId<HTMLButtonElement>("send");
+const welcomeTemplate = byId<HTMLTemplateElement>("welcome-template");
 
-// One id per page load = one conversation. Every question sends it, so the server can load
-// this chat's earlier turns (short-term memory). Reloading the page starts a fresh chat.
-const conversationId = crypto.randomUUID();
+// One id per conversation. Every question sends it, so the server can load this chat's
+// earlier turns (short-term memory). "New chat" and reloading the page start a fresh one.
+let conversationId = crypto.randomUUID();
+let busy = false; // one question at a time
+let controller: AbortController | null = null; // aborts the running question (Stop, New chat)
+const asked: string[] = []; // questions of this chat, so follow-up chips don't repeat them
+let showMemory = false; // the "What Mosaic remembers" panel: live data outside the demo only
 
 /** Create an element with a class and optional text. Text always goes in via textContent. */
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text = ""): HTMLElementTagNameMap[K] {
@@ -71,9 +97,51 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text 
   return node;
 }
 
+// Line icons (24x24, drawn with the current text colour). Built as SVG elements, not markup
+// strings, so nothing is ever parsed as HTML.
+const ICONS = {
+  send: "M12 19V5M5 12l7-7 7 7",
+  stop: "M7 7h10v10H7z",
+  copy: "M9 9h11v11H9zM5 15H4V4h11v1",
+  check: "M5 12l5 5L20 7",
+  arrow: "M5 12h14M13 6l6 6-6 6",
+  retry: "M4 12a8 8 0 1 0 2.4-5.7M4 4v4h4",
+  close: "M6 6l12 12M18 6L6 18",
+  steps: "M4 6h16M4 12h10M4 18h6",
+};
+
+function icon(name: keyof typeof ICONS): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.classList.add("icon", `icon-${name}`);
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", ICONS[name]);
+  svg.append(path);
+  return svg;
+}
+
+/** A small text button with an icon, used in the answer's toolbar and the error card. */
+function toolButton(iconName: keyof typeof ICONS, label: string): HTMLButtonElement {
+  const button = el("button", "tool");
+  button.type = "button";
+  button.append(icon(iconName), el("span", "", label));
+  return button;
+}
+
 /** Only real web links become hrefs, so a javascript: URL from data can never be clicked. */
 function safeUrl(url: string | null): string | null {
   return url && /^https?:\/\//.test(url) ? url : null;
+}
+
+function linkTo<T extends HTMLElement>(node: T, url: string | null): T {
+  if (node instanceof HTMLAnchorElement && url) {
+    node.href = url;
+    node.target = "_blank";
+    node.rel = "noopener noreferrer";
+  }
+  return node;
 }
 
 /** A small "GMAIL" / "NOTION" tag naming where an item came from. */
@@ -90,17 +158,8 @@ function formatDate(value: string | null): string {
   return isNaN(parsed.getTime()) ? value : parsed.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
 }
 
-/**
- * Add one chat bubble and scroll to it. textContent (not innerHTML) is used on purpose, so
- * text from emails or the LLM is always shown as plain text and can never inject HTML or
- * scripts (XSS).
- */
-function addMessage(text: string, role: Role, pending = false): HTMLDivElement {
-  document.getElementById("empty")?.remove(); // the welcome screen goes away with the first message
-  const bubble = el("div", `msg ${role}${pending ? " pending" : ""}`, text);
-  messages.appendChild(bubble);
+function scrollToEnd(): void {
   messages.scrollTop = messages.scrollHeight;
-  return bubble;
 }
 
 /**
@@ -133,13 +192,8 @@ function renderInline(line: string, sources: Map<number, Source>): Node[] {
     } else if (cite && sources.has(Number(cite[1]))) {
       const source = sources.get(Number(cite[1]))!;
       const url = safeUrl(source.url);
-      const chip = el(url ? "a" : "span", "cite", cite[1]);
+      const chip = linkTo(el(url ? "a" : "span", "cite", cite[1]), url);
       chip.title = `${source.source === "gmail" ? "Gmail" : "Notion"}: ${source.title}`;
-      if (chip instanceof HTMLAnchorElement && url) {
-        chip.href = url;
-        chip.target = "_blank";
-        chip.rel = "noopener noreferrer";
-      }
       nodes.push(chip);
     } else {
       nodes.push(document.createTextNode(piece));
@@ -189,52 +243,47 @@ function renderAnswer(answer: string, sources: Map<number, Source>): HTMLDivElem
   return body;
 }
 
-/** Source cards under the answer, numbered like the [n] chips. Each card links to the original. */
-function renderSources(sources: Source[]): HTMLDivElement {
-  const grid = el("div", "msg-sources");
+/** "Sources": one compact card per cited item, numbered like the [n] chips, linking to the original. */
+function renderSources(sources: Source[]): HTMLElement {
+  const section = el("section", "reply-sources");
+  section.append(el("h5", "reply-label", "Sources"));
+  const grid = el("div", "source-grid");
   for (const source of sources) {
     const url = safeUrl(source.url);
-    const card = el(url ? "a" : "div", "source-card");
-    if (card instanceof HTMLAnchorElement && url) {
-      card.href = url;
-      card.target = "_blank";
-      card.rel = "noopener noreferrer";
-    }
+    const card = linkTo(el(url ? "a" : "div", "source-card"), url);
     const head = el("div", "source-head");
     head.append(el("span", "cite", String(source.n)), sourceTag(source.source));
     card.append(head, el("b", "", source.title), el("span", "meta", formatDate(source.date)));
     grid.append(card);
   }
-  return grid;
+  section.append(grid);
+  return section;
 }
 
 /**
- * A tracker update waiting for the student's decision. Nothing changes until "Yes" is clicked.
+ * A tracker update waiting for the student's decision. Nothing changes until "Update" is clicked.
  * Every word comes from the server's evidence, not the model's prose, so the card shows exactly
  * what will change and which mail it's based on.
  */
 function renderAction(action: ProposedAction): HTMLDivElement {
   const card = el("div", "action-card");
+  card.append(el("h5", "reply-label", "Needs your approval"));
   card.append(el("div", "action-title", `Update ${action.title} in your tracker?`));
   const change = el("div", "action-change");
-  change.append(el("span", "chip", action.from_status), document.createTextNode(" → "), el("span", "chip warn", action.to_status));
+  change.append(el("span", "chip", action.from_status), icon("arrow"), el("span", "chip warn", action.to_status));
   card.append(change);
 
   const proof = action.evidence;
   const url = safeUrl(proof?.url ?? null);
-  const basis = el(url ? "a" : "div", "action-basis");
-  if (basis instanceof HTMLAnchorElement && url) {
-    basis.href = url;
-    basis.target = "_blank";
-    basis.rel = "noopener noreferrer";
-  }
+  const basis = linkTo(el(url ? "a" : "div", "action-basis"), url);
   basis.textContent = proof
     ? `Based on: ${proof.title ?? "a mail"} · ${proof.from ?? "unknown sender"} · ${formatDate(proof.date)}`
     : "You asked for this change.";
   card.append(basis);
 
-  const yes = el("button", "pill dark sm", "Yes, update");
-  const no = el("button", "pill sm", "No");
+  const yes = el("button", "pill dark sm", "Update tracker");
+  const no = el("button", "pill sm", "Not now");
+  yes.type = no.type = "button";
   const buttons = el("div", "action-buttons");
   buttons.append(yes, no);
   card.append(buttons);
@@ -242,47 +291,112 @@ function renderAction(action: ProposedAction): HTMLDivElement {
   const decide = async (approve: boolean) => {
     yes.disabled = no.disabled = true;
     let message: string;
+    let ok = false;
     try {
       const response = await fetch(`/actions/${encodeURIComponent(action.id)}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ conversation_id: conversationId, approve }),
       });
+      ok = response.ok;
       message = response.ok
         ? ((await response.json()) as { message: string }).message
         : "This update has expired or was already decided. Ask again if it's still needed.";
     } catch {
       message = "Couldn't reach the server, so nothing was changed.";
     }
-    buttons.replaceWith(el("div", "action-result", message));
+    buttons.replaceWith(el("div", `action-result${ok ? "" : " failed"}`, message));
   };
-  yes.type = no.type = "button";
   yes.addEventListener("click", () => void decide(true));
   no.addEventListener("click", () => void decide(false));
   return card;
 }
 
-/** A collapsible "how I got this" panel: the plan (if any) and every tool call per round. */
-function renderTrace(data: ChatResponse): HTMLDetailsElement | null {
-  if (!data.trace.length && !data.plan.length) return null;
-  const details = el("details", "msg-trace");
-  const toolCalls = data.trace.filter((step) => !step.call.startsWith("plan(")).length;
-  details.append(el("summary", "", `Agent trace · ${toolCalls} tool call${toolCalls === 1 ? "" : "s"}`));
+/** The plan (if any) and every tool call per round, hidden until "Steps" is clicked. */
+function renderTrace(data: ChatResponse): HTMLDivElement {
+  const panel = el("div", "trace-panel");
+  panel.hidden = true;
   if (data.plan.length) {
-    const plan = el("div", "trace-plan", "Plan");
-    const steps = el("ol");
+    panel.append(el("h5", "reply-label", "Plan"));
+    const steps = el("ol", "trace-plan");
     for (const question of data.plan) steps.append(el("li", "", question));
-    plan.append(steps);
-    details.append(plan);
+    panel.append(steps);
   }
+  panel.append(el("h5", "reply-label", "Tool calls"));
   const list = el("ol", "trace-steps");
   for (const step of data.trace) {
     const item = el("li");
     item.append(el("span", "round", `R${step.round}`), el("code", "", step.call), el("span", "result", step.result));
     list.append(item);
   }
-  details.append(list);
-  return details;
+  panel.append(list);
+  return panel;
+}
+
+/** The answer as plain text for the clipboard, with its sources listed underneath. */
+function plainText(data: ChatResponse): string {
+  const lines = data.sources.map(
+    (s) => `[${s.n}] ${s.source === "gmail" ? "Gmail" : "Notion"}: ${s.title}${s.date ? ` (${formatDate(s.date)})` : ""}${s.url ? ` ${s.url}` : ""}`,
+  );
+  return lines.length ? `${data.answer}\n\nSources:\n${lines.join("\n")}` : data.answer;
+}
+
+/** "2 searches · 9.8s · gemini-3.5-flash", plus Copy and Steps. What the answer cost, at a glance. */
+function renderToolbar(data: ChatResponse, trace: HTMLDivElement): HTMLDivElement {
+  const bar = el("div", "reply-toolbar");
+  const searches = data.trace.filter((step) => /^(search_emails|query_notion)\(/.test(step.call)).length;
+  const facts = data.cached
+    ? ["Instant", "cached answer"]
+    : [
+        `${searches} search${searches === 1 ? "" : "es"}`,
+        `${(data.elapsed_ms / 1000).toFixed(1)}s`,
+        ...(data.model ? [data.model] : []),
+      ];
+  bar.append(el("span", "reply-facts", facts.join(" · ")));
+
+  const copy = toolButton("copy", "Copy");
+  copy.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(plainText(data));
+      copy.replaceChildren(icon("check"), el("span", "", "Copied"));
+    } catch {
+      copy.replaceChildren(icon("close"), el("span", "", "Copy failed"));
+    }
+    window.setTimeout(() => copy.replaceChildren(icon("copy"), el("span", "", "Copy")), 1800);
+  });
+  bar.append(copy);
+
+  if (data.trace.length || data.plan.length) {
+    const steps = toolButton("steps", "Steps");
+    steps.setAttribute("aria-expanded", "false");
+    steps.addEventListener("click", () => {
+      trace.hidden = !trace.hidden;
+      steps.setAttribute("aria-expanded", String(!trace.hidden));
+    });
+    bar.append(steps);
+  }
+  return bar;
+}
+
+/** One assistant turn: a small "Mosaic" header and a body that's filled as the answer arrives. */
+function addReply(): { reply: HTMLElement; body: HTMLDivElement; head: HTMLDivElement } {
+  document.getElementById("welcome")?.remove(); // the welcome screen goes away with the first question
+  const reply = el("article", "reply");
+  const head = el("div", "reply-head");
+  const mark = el("span", "logo-mark small");
+  for (let i = 0; i < 4; i++) mark.append(el("span"));
+  head.append(mark, el("b", "", "Mosaic"));
+  const body = el("div", "reply-body");
+  reply.append(head, body);
+  messages.append(reply);
+  scrollToEnd();
+  return { reply, body, head };
+}
+
+function addUserMessage(question: string): void {
+  document.getElementById("welcome")?.remove();
+  messages.append(el("div", "msg user", question));
+  scrollToEnd();
 }
 
 /**
@@ -292,15 +406,21 @@ function renderTrace(data: ChatResponse): HTMLDetailsElement | null {
  * The reply is a stream of Server-Sent Events ("data: {json}" blocks separated by a blank
  * line). EventSource can't send a POST body, so the body is read chunk by chunk with fetch.
  * A chunk can end in the middle of an event, so the unfinished tail is kept for the next one.
+ * Aborting `signal` closes the connection, and the server then cancels the agent.
  */
-async function askMosaic(question: string, onEvent: (event: StreamEvent) => void): Promise<ChatResponse> {
+async function askMosaic(question: string, onEvent: (event: StreamEvent) => void, signal: AbortSignal): Promise<ChatResponse> {
   const body: ChatRequest = { question, conversation_id: conversationId };
   const response = await fetch("/chat/stream", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+    signal,
   });
-  if (!response.ok || !response.body) throw new Error(`Server returned ${response.status}`);
+  if (!response.ok || !response.body) {
+    // 429 (rate limit) and 422 (bad input) carry a readable explanation in `detail`.
+    const detail = await response.json().then((d: { detail?: unknown }) => d.detail).catch(() => null);
+    throw new Error(typeof detail === "string" ? detail : `The server answered ${response.status}. Please try again.`);
+  }
 
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = "";
@@ -318,7 +438,7 @@ async function askMosaic(question: string, onEvent: (event: StreamEvent) => void
       onEvent(event);
     }
   }
-  throw new Error("The connection closed before the answer arrived");
+  throw new Error("The connection closed before the answer arrived. Please try again.");
 }
 
 /** "2 results" → "2 mails" / "10 rows"; errors become "failed"; anything else is hidden. */
@@ -355,19 +475,19 @@ function renderLiveStep(event: Extract<StreamEvent, { type: "step" }>): HTMLLIEl
 }
 
 /**
- * The "working on it" bubble: live step lines, what the agent is doing now, and a timer.
+ * The "working on it" panel: live step lines, what the agent is doing now, and a timer.
  * Every line comes from a real event (a model call starting, a tool call finishing), so the
  * page never shows progress that didn't happen.
  */
-function startLiveBubble(): { bubble: HTMLDivElement; handle: (event: StreamEvent) => void; stop: () => void } {
-  const bubble = addMessage("", "bot", true);
-  bubble.classList.add("live");
+function startLivePanel(body: HTMLDivElement): { handle: (event: StreamEvent) => void; stop: () => void } {
+  const panel = el("div", "live-panel");
   const steps = el("ol", "live-steps");
   const label = el("span", "label", "Understanding your question");
   const timer = el("span", "timer", "0s");
   const status = el("div", "live-status");
   status.append(el("span", "spinner"), label, timer);
-  bubble.append(steps, status);
+  panel.append(steps, status);
+  body.append(panel);
 
   const started = performance.now();
   const tick = window.setInterval(() => {
@@ -384,101 +504,185 @@ function startLiveBubble(): { bubble: HTMLDivElement; handle: (event: StreamEven
       steps.replaceChildren(el("li", "note appear", "Retrying with a backup model"));
       label.textContent = "Understanding your question";
     }
-    messages.scrollTop = messages.scrollHeight;
+    scrollToEnd();
   };
-  return { bubble, handle, stop: () => window.clearInterval(tick) };
+  return { handle, stop: () => window.clearInterval(tick) };
+}
+
+/** A failed or stopped answer, with a button that asks the same question again. */
+function renderProblem(message: string, question: string, kind: "error" | "stopped" = "error"): HTMLDivElement {
+  const card = el("div", `reply-problem ${kind}`);
+  card.append(el("p", "", message));
+  const retry = toolButton("retry", "Try again");
+  retry.addEventListener("click", () => submitQuestion(question));
+  card.append(retry);
+  return card;
 }
 
 // Questions that work well on the sample data. After each answer, up to three whose topic
-// hasn't come up yet are offered as chips, so a visitor always has an easy next thing to try.
-// The topic is matched loosely, so "What's happening with Swiggy?" also retires the Swiggy chip.
+// hasn't come up yet are offered, so a visitor always has an easy next thing to try.
+// The topic is matched loosely, so "What's happening with Swiggy?" also retires the Swiggy one.
 const SAMPLE_QUESTIONS: { question: string; topic: RegExp }[] = [
   { question: "When is my Razorpay interview?", topic: /razorpay/i },
-  { question: "What do I need to submit this week?", topic: /submit|due|deadline/i },
-  { question: "Status of my Swiggy application?", topic: /swiggy/i },
+  { question: "What do I need to submit this week?", topic: /submit|due|deadline|week/i },
+  { question: "What's the status of my Swiggy application?", topic: /swiggy/i },
   { question: "Which companies have rejected me?", topic: /reject/i },
   { question: "Do I have any internship offers?", topic: /offer/i },
   { question: "Is there anything I need to do for my Google application?", topic: /google/i },
 ];
-const asked: string[] = [];
 
-function showFollowUps(): void {
-  document.querySelector(".followups")?.remove();
+function showRelated(): void {
+  document.querySelector(".related")?.remove();
   const next = SAMPLE_QUESTIONS.filter(({ topic }) => !asked.some((question) => topic.test(question)))
     .map(({ question }) => question)
     .slice(0, 3);
   if (!next.length) return;
-  const row = el("div", "followups appear");
-  for (const question of next) row.append(suggestionButton(question));
-  messages.append(row);
+  const section = el("section", "related appear");
+  section.append(el("h5", "reply-label", "Related"));
+  for (const question of next) {
+    const row = el("button", "related-row suggestion");
+    row.type = "button";
+    row.dataset.question = question;
+    row.append(el("span", "", question), icon("arrow"));
+    row.addEventListener("click", () => submitQuestion(question));
+    section.append(row);
+  }
+  messages.append(section);
 }
 
-function suggestionButton(question: string): HTMLButtonElement {
-  const button = el("button", "pill sm suggestion", question);
-  button.type = "button";
-  button.addEventListener("click", () => {
-    input.value = question;
-    form.requestSubmit();
-  });
-  return button;
+/** Switch the send button between "Send" and "Stop" while a question is running. */
+function setBusy(value: boolean): void {
+  busy = value;
+  sendButton.replaceChildren(icon(value ? "stop" : "send"));
+  sendButton.classList.toggle("stop", value);
+  sendButton.setAttribute("aria-label", value ? "Stop" : "Send");
+  sendButton.title = value ? "Stop answering" : "Send";
 }
 
-// On submit: show the question and a live progress bubble, then replace it with the formatted
-// answer, its sources and the trace, or a readable error. The button is disabled meanwhile to
-// block double sends.
-let busy = false; // one question at a time: side-panel buttons submit the form even while one runs
+/** Grow the textarea with its content, up to the max height set in CSS. */
+function autoGrow(): void {
+  input.style.height = "auto";
+  input.style.height = `${input.scrollHeight}px`;
+}
 
+function submitQuestion(question: string): void {
+  if (busy) return;
+  input.value = question;
+  autoGrow();
+  form.requestSubmit();
+}
+
+// On submit: show the question and a live progress panel, then replace it with the formatted
+// answer, its sources, any approval card and the toolbar, or a readable error.
 form.addEventListener("submit", async (event: SubmitEvent) => {
   event.preventDefault();
   const question = input.value.trim();
   if (!question || busy) return;
-  busy = true;
+  setBusy(true);
+  controller = new AbortController();
 
-  document.querySelector(".followups")?.remove();
+  document.querySelector(".related")?.remove();
   asked.push(question);
-  addMessage(question, "user");
+  addUserMessage(question);
   input.value = "";
-  sendButton.disabled = true;
-  const live = startLiveBubble();
-  const reply = live.bubble;
+  autoGrow();
+  const { body, head } = addReply();
+  const live = startLivePanel(body);
 
   try {
-    const data = await askMosaic(question, live.handle);
+    const data = await askMosaic(question, live.handle, controller.signal);
     const sources = new Map(data.sources.map((source) => [source.n, source]));
-    reply.classList.remove("live");
-    reply.classList.add("rich");
-    reply.replaceChildren(renderAnswer(data.answer, sources));
-    if (data.sources.length) reply.append(renderSources(data.sources));
-    for (const action of data.actions ?? []) reply.append(renderAction(action));
     const trace = renderTrace(data);
-    if (trace) reply.append(trace);
-    showFollowUps();
+    if (data.cached) head.append(el("span", "reply-badge", "Cached"));
+    body.replaceChildren(renderAnswer(data.answer, sources));
+    if (data.sources.length) body.append(renderSources(data.sources));
+    for (const action of data.actions ?? []) body.append(renderAction(action));
+    if (data.status === "overloaded" || data.status === "timeout") {
+      body.append(renderProblem("You can ask again in a moment.", question));
+    } else {
+      body.append(renderToolbar(data, trace), trace);
+    }
+    showRelated();
+    if (showMemory) void loadMemories(); // the answer may have saved a new fact
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    reply.classList.remove("live");
-    reply.textContent = `Something went wrong: ${message}`;
+    const stopped = error instanceof DOMException && error.name === "AbortError";
+    body.replaceChildren(
+      stopped
+        ? renderProblem("Stopped. Nothing more will be searched for this question.", question, "stopped")
+        : renderProblem(error instanceof Error ? error.message : String(error), question),
+    );
   } finally {
-    busy = false;
     live.stop();
-    reply.classList.remove("pending");
-    sendButton.disabled = false;
+    controller = null;
+    setBusy(false);
     input.focus();
-    messages.scrollTop = messages.scrollHeight;
+    scrollToEnd();
   }
 });
 
-// Suggested questions (welcome screen and side panel): fill the input and submit through the same handler.
-for (const button of document.querySelectorAll<HTMLButtonElement>(".suggestion")) {
-  button.addEventListener("click", () => {
-    input.value = button.textContent ?? "";
+// While a question runs, the send button is a stop button: aborting the request closes the
+// stream, and the server cancels the agent so no more model quota is spent on it.
+sendButton.addEventListener("click", (event) => {
+  if (!busy) return;
+  event.preventDefault();
+  controller?.abort();
+});
+
+// Enter sends, Shift+Enter starts a new line. isComposing: don't send halfway through an
+// IME composition (e.g. typing Hindi with a phonetic keyboard).
+input.addEventListener("keydown", (event: KeyboardEvent) => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
     form.requestSubmit();
-  });
+  }
+});
+input.addEventListener("input", autoGrow);
+
+/** Show the welcome screen and wire its example questions. */
+function showWelcome(): void {
+  messages.replaceChildren(welcomeTemplate.content.cloneNode(true));
+  for (const button of messages.querySelectorAll<HTMLButtonElement>(".starter")) {
+    button.addEventListener("click", () => submitQuestion(button.dataset.question ?? ""));
+  }
 }
 
-interface AppConfig {
-  data: "mock" | "live";
-  demo: boolean;
-  today: string | null; // the pinned "today" on sample data, e.g. "2026-10-24"
+// "New chat": stop anything running, forget this chat's id (the server keeps its history, but
+// the next question starts a new conversation with no earlier turns), and show the welcome.
+byId<HTMLButtonElement>("new-chat").addEventListener("click", () => {
+  controller?.abort();
+  conversationId = crypto.randomUUID();
+  asked.length = 0;
+  showWelcome();
+  input.value = "";
+  autoGrow();
+  input.focus();
+});
+
+/** The long-term facts, each with a button to forget it (DELETE /memories/{id}). */
+async function loadMemories(): Promise<void> {
+  const response = await fetch("/memories");
+  if (!response.ok) return;
+  const facts: Fact[] = await response.json();
+  const list = byId<HTMLUListElement>("memory-list");
+  list.replaceChildren();
+  for (const fact of facts) {
+    const item = el("li");
+    const forget = el("button", "forget");
+    forget.type = "button";
+    forget.title = "Forget this";
+    forget.setAttribute("aria-label", `Forget: ${fact.fact}`);
+    forget.append(icon("close"));
+    forget.addEventListener("click", async () => {
+      forget.disabled = true;
+      const result = await fetch(`/memories/${fact.id}`, { method: "DELETE" }).catch(() => null);
+      if (result?.ok || result?.status === 404) item.remove();
+      else forget.disabled = false;
+      byId<HTMLParagraphElement>("memory-empty").hidden = list.children.length > 0;
+    });
+    item.append(el("span", "", fact.fact), forget);
+    list.append(item);
+  }
+  byId<HTMLParagraphElement>("memory-empty").hidden = facts.length > 0;
 }
 
 /**
@@ -504,7 +708,13 @@ async function showDataSource(): Promise<void> {
   for (const section of document.querySelectorAll<HTMLElement>("[data-mode]")) {
     section.hidden = section.dataset.mode !== config.data;
   }
+  showMemory = config.data === "live" && !config.demo;
+  byId<HTMLElement>("memory-section").hidden = !showMemory;
+  if (showMemory) await loadMemories();
 }
+
+setBusy(false);
+showWelcome();
 showDataSource().catch(() => {}); // the chat works without it; only the description is missing
 
 // A question passed in the link (the landing page's examples open /chat?q=...) is asked right
@@ -512,6 +722,5 @@ showDataSource().catch(() => {}); // the chat works without it; only the descrip
 const linkedQuestion = new URLSearchParams(location.search).get("q");
 if (linkedQuestion) {
   history.replaceState(null, "", location.pathname);
-  input.value = linkedQuestion;
-  form.requestSubmit();
+  submitQuestion(linkedQuestion);
 }
