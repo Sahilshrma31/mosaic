@@ -305,8 +305,8 @@ function countUp(node) {
     };
     requestAnimationFrame(tick);
 }
-const metrics = document.querySelector(".metrics");
-if (metrics && !reduceMotion) {
+// Each row of metrics counts up the first time it scrolls into view.
+for (const metrics of reduceMotion ? [] : Array.from(document.querySelectorAll(".metrics"))) {
     const counters = Array.from(metrics.querySelectorAll("[data-count]"));
     counters.forEach((node) => (node.textContent = "0"));
     const counterObserver = new IntersectionObserver(([entry]) => {

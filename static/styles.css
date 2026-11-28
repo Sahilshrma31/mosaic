@@ -566,6 +566,7 @@ footer .container { display: flex; justify-content: space-between; align-items: 
 
 /* Evaluation */
 .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+.metrics + .metrics { margin-top: 16px; }
 .metric { background: var(--surface); border: 1px solid var(--border); border-radius: 22px; padding: 28px; }
 .metric .value { font-size: clamp(48px, 6vw, 72px); line-height: 1; letter-spacing: -0.04em; }
 .metric .value b { font-weight: 400; font-variant-numeric: tabular-nums; }

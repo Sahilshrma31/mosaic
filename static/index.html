@@ -290,13 +290,19 @@
           <div class="eyebrow">Evaluation</div>
           <h2>Measured, not claimed</h2>
         </div>
-        <p>25 cases on sample data with known answers, each run with a pinned date and fresh memory,
-          graded by rules, with the failures read by hand.</p>
+        <p>25 answer cases on sample data with known answers, each run with a pinned date and fresh
+          memory, graded by rules, with the failures read by hand. Search and server load are measured
+          separately, without the model.</p>
       </div>
       <div class="metrics reveal">
         <div class="metric"><div class="value"><b data-count="96">96</b>%</div><div class="label">Answer accuracy</div><div class="sub">24 of 25 cases</div></div>
         <div class="metric"><div class="value"><b data-count="95">95</b>%</div><div class="label">Citation accuracy</div><div class="sub">21 of 22 scored cases</div></div>
         <div class="metric"><div class="value"><b data-count="10.2">10.2</b>s</div><div class="label">Median time per case</div><div class="sub">free-tier models, slowest 19.2s</div></div>
+      </div>
+      <div class="metrics reveal">
+        <div class="metric"><div class="value"><b data-count="100">100</b>%</div><div class="label">Search recall@5</div><div class="sub">35 queries the model really sent; 91.7% on a held-out set</div></div>
+        <div class="metric"><div class="value"><b data-count="124">124</b>ms</div><div class="label">p95 server overhead</div><div class="sub">200 concurrent questions, model faked</div></div>
+        <div class="metric"><div class="value"><b data-count="145">145</b>/s</div><div class="label">Answers per second</div><div class="sub">one instance, at 200 concurrent questions</div></div>
       </div>
       <div class="cats reveal">
         <span class="chip">Simple lookups</span><span class="chip">Latest info wins</span><span class="chip">Notion vs Gmail mismatches</span>
