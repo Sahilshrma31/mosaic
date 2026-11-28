@@ -36,3 +36,42 @@ def test_duplicate_fact_is_saved_once(temp_memory):
 def test_fact_whitespace_is_trimmed(temp_memory):
     temp_memory.remember("  Google is my dream company  ")
     assert temp_memory.all_facts() == ["Google is my dream company"]
+
+
+def test_every_connection_is_closed(temp_memory, monkeypatch):
+    """Regression: `with sqlite3.connect() as db` commits but never closes, which leaked one
+    open file handle per call until garbage collection."""
+    import sqlite3
+
+    opened: list = []
+    real_connect = sqlite3.connect
+
+    class TrackedConnection(sqlite3.Connection):
+        closed = False
+
+        def close(self):
+            self.closed = True
+            super().close()
+
+    def tracking_connect(*args, **kwargs):
+        connection = real_connect(*args, factory=TrackedConnection, **kwargs)
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(temp_memory.sqlite3, "connect", tracking_connect)
+    temp_memory.add_message("chat-1", "user", "Hi")
+    temp_memory.recent_history("chat-1")
+    temp_memory.remember("Prefers backend roles")
+    temp_memory.all_facts()
+    temp_memory.run_stats()
+    assert opened and all(connection.closed for connection in opened)
+
+
+def test_a_failed_write_is_rolled_back(temp_memory):
+    import pytest
+
+    with pytest.raises(RuntimeError):
+        with temp_memory._connect() as db:
+            db.execute("INSERT INTO memories (fact, created_at) VALUES ('half-done', 'now')")
+            raise RuntimeError("crash in the middle of a unit of work")
+    assert temp_memory.all_facts() == []

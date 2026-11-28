@@ -16,6 +16,8 @@ cheap, and it keeps the functions safe to call from any request.
 import math
 import sqlite3
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -32,8 +34,20 @@ ACTION_TTL = timedelta(hours=1)
 RUNS_RETENTION = timedelta(days=30)
 
 
-def _connect() -> sqlite3.Connection:
-    return sqlite3.connect(DB_FILE)
+@contextmanager
+def _connect() -> Iterator[sqlite3.Connection]:
+    """A connection for one unit of work: committed on success, rolled back on error, always closed.
+
+    `with sqlite3.connect(...) as db:` only commits or rolls back: it never closes the
+    connection, so each call would leave an open file handle behind until garbage collection.
+    The timeout makes a writer wait up to 5s for another writer's lock instead of failing at once.
+    """
+    db = sqlite3.connect(DB_FILE, timeout=5)
+    try:
+        with db:  # commit on success, rollback on exception
+            yield db
+    finally:
+        db.close()
 
 
 def _now() -> str:

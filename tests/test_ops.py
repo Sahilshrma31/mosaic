@@ -186,3 +186,21 @@ def test_a_hung_tool_call_times_out_into_an_error_the_model_can_read(monkeypatch
     hub._route = {"search_emails": HungServer()}
     result = asyncio.run(hub.call("search_emails", {"query": "swiggy"}))
     assert "timed out" in result["error"]
+
+
+def test_a_stopped_question_is_recorded_as_cancelled_not_as_an_error(monkeypatch):
+    async def slow_loop(*args, **kwargs):
+        await asyncio.sleep(5)
+
+    async def ask_then_stop():
+        task = asyncio.create_task(agent.run_agent("Hi", hub=None))
+        await asyncio.sleep(0.05)
+        task.cancel()  # what the server does when the browser stops reading the stream
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    monkeypatch.setattr(agent, "_run_loop", slow_loop)
+    asyncio.run(ask_then_stop())
+    stats = memory.run_stats()
+    assert stats["by_status"] == {"cancelled": 1}
+    assert stats["error_rate"] == 0.0

@@ -506,22 +506,28 @@ async def run_agent(
     """
     started = time.perf_counter()
     reply: AgentReply | None = None
+    cancelled = False
     try:
         async with asyncio.timeout(QUESTION_TIMEOUT_S):
             reply = await _answer(question, hub, conversation_id, today, on_event)
     except TimeoutError:
         log.warning("question timed out after %ss", QUESTION_TIMEOUT_S)
         reply = AgentReply(TIMEOUT_MESSAGE, status="timeout")
+    except asyncio.CancelledError:
+        # The student pressed Stop or closed the tab. That's not a failure, so it mustn't
+        # count towards the error rate, but it's still worth knowing how often it happens.
+        cancelled = True
+        raise
     finally:
         elapsed_ms = round((time.perf_counter() - started) * 1000)
-        _record(reply, elapsed_ms)
+        _record(reply, elapsed_ms, cancelled)
     reply.elapsed_ms = elapsed_ms
     return reply
 
 
-def _record(reply: AgentReply | None, elapsed_ms: int) -> None:
+def _record(reply: AgentReply | None, elapsed_ms: int, cancelled: bool = False) -> None:
     """Log one finished question and store its metrics. `reply` is None when it raised."""
-    status = reply.status if reply else "error"
+    status = "cancelled" if cancelled else reply.status if reply else "error"
     usage = reply.usage if reply else {}
     fields = {"status": status, "model": reply.model if reply else "", "latency_ms": elapsed_ms, **usage}
     log.log(logging.ERROR if status == "error" else logging.INFO, "question finished: %s in %dms", status, elapsed_ms,
