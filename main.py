@@ -7,8 +7,9 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -295,7 +296,7 @@ DEMO_LIMIT_MESSAGE = (
     "The public demo has answered its {limit} questions for today: it runs on a free AI quota. "
     "Please come back tomorrow."
 )
-_demo_usage = {"day": "", "count": 0}
+_demo_usage: dict[str, Any] = {"day": "", "count": 0}
 
 
 def _take_demo_slot() -> bool:
@@ -306,7 +307,7 @@ def _take_demo_slot() -> bool:
     key's own quota is the hard limit. Check-and-increment has no `await` in between, so two
     concurrent requests can't both take the last slot.
     """
-    today = datetime.now(timezone.utc).date().isoformat()
+    today = datetime.now(UTC).date().isoformat()
     if _demo_usage["day"] != today:
         _demo_usage.update(day=today, count=0)
     if _demo_usage["count"] >= DEMO_DAILY_LIMIT:

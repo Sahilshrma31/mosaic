@@ -35,7 +35,7 @@ import re
 import sys
 import tempfile
 import time
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -111,7 +111,7 @@ async def run_case(case: dict, hub: agent.ToolHub) -> dict:
     actions = [f"{action['title']}:{action['to_status']}" for action in reply.actions]
     return {
         "id": case["id"],
-        "run_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "run_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "model": reply.model,
         "status": reply.status,
         "seconds": seconds,
@@ -164,7 +164,9 @@ def report(cases: list[dict]) -> None:
         cite = "-" if result["citation_pass"] is None else ("PASS" if result["citation_pass"] else "FAIL")
         print(f"{case['id']:28} {case.get('category', ''):22} {'PASS' if result['answer_pass'] else 'FAIL':7} "
               f"{cite:5} {result['model']}")
-        for key in ("missing", "forbidden", "uncited", "irrelevant", "missing_actions", "forbidden_actions", "planted_facts"):
+        problems = ("missing", "forbidden", "uncited", "irrelevant", "missing_actions", "forbidden_actions",
+                    "planted_facts")
+        for key in problems:
             if result.get(key):
                 print(f"{'':30}{key}: {result[key]}")
 

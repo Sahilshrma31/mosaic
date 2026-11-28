@@ -70,8 +70,7 @@ def test_every_connection_is_closed(temp_memory, monkeypatch):
 def test_a_failed_write_is_rolled_back(temp_memory):
     import pytest
 
-    with pytest.raises(RuntimeError):
-        with temp_memory._connect() as db:
-            db.execute("INSERT INTO memories (fact, created_at) VALUES ('half-done', 'now')")
-            raise RuntimeError("crash in the middle of a unit of work")
+    with pytest.raises(RuntimeError), temp_memory._connect() as db:
+        db.execute("INSERT INTO memories (fact, created_at) VALUES ('half-done', 'now')")
+        raise RuntimeError("crash in the middle of a unit of work")
     assert temp_memory.all_facts() == []

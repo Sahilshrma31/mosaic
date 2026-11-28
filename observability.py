@@ -14,18 +14,10 @@ import json
 import logging
 import os
 import sys
-import uuid
 from contextvars import ContextVar
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 request_id: ContextVar[str] = ContextVar("request_id", default="-")
-
-
-def new_request_id() -> str:
-    """Start a new question: create a short id and make it the current one for this task."""
-    rid = uuid.uuid4().hex[:12]
-    request_id.set(rid)
-    return rid
 
 
 class _RequestIdFilter(logging.Filter):
@@ -41,7 +33,7 @@ class _JsonFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         payload = {
-            "time": datetime.fromtimestamp(record.created, timezone.utc).isoformat(timespec="milliseconds"),
+            "time": datetime.fromtimestamp(record.created, UTC).isoformat(timespec="milliseconds"),
             "level": record.levelname,
             "logger": record.name,
             "request_id": getattr(record, "request_id", "-"),

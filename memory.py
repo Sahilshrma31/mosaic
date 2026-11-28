@@ -18,7 +18,7 @@ import sqlite3
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 DB_FILE = Path(__file__).parent / "mosaic.db"
@@ -51,7 +51,7 @@ def _connect() -> Iterator[sqlite3.Connection]:
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def ping() -> None:
@@ -109,7 +109,7 @@ def init() -> None:
             )"""
         )
         db.execute("CREATE INDEX IF NOT EXISTS runs_by_time ON runs (created_at)")
-        cutoff = (datetime.now(timezone.utc) - RUNS_RETENTION).isoformat()
+        cutoff = (datetime.now(UTC) - RUNS_RETENTION).isoformat()
         db.execute("DELETE FROM runs WHERE created_at < ?", (cutoff,))
 
 
@@ -170,7 +170,8 @@ def create_action(conversation_id: str, row_id: str, title: str, from_status: st
     action_id = uuid.uuid4().hex
     with _connect() as db:
         db.execute(
-            "INSERT INTO pending_actions (id, conversation_id, row_id, title, from_status, to_status, state, created_at)"
+            "INSERT INTO pending_actions"
+            " (id, conversation_id, row_id, title, from_status, to_status, state, created_at)"
             " VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
             (action_id, conversation_id, row_id, title, from_status, to_status, _now()),
         )
@@ -184,7 +185,7 @@ def claim_action(action_id: str, conversation_id: str) -> dict | None:
     It must belong to the same conversation and be under ACTION_TTL old: an old card shouldn't
     apply a change based on data that may no longer be true.
     """
-    cutoff = (datetime.now(timezone.utc) - ACTION_TTL).isoformat()
+    cutoff = (datetime.now(UTC) - ACTION_TTL).isoformat()
     with _connect() as db:
         claimed = db.execute(
             "UPDATE pending_actions SET state = 'processing'"
@@ -196,7 +197,7 @@ def claim_action(action_id: str, conversation_id: str) -> dict | None:
         row = db.execute(
             "SELECT id, row_id, title, from_status, to_status FROM pending_actions WHERE id = ?", (action_id,)
         ).fetchone()
-    return dict(zip(("id", "row_id", "title", "from_status", "to_status"), row))
+    return dict(zip(("id", "row_id", "title", "from_status", "to_status"), row, strict=True))
 
 
 def finish_action(action_id: str, state: str) -> None:
@@ -231,7 +232,7 @@ def run_stats(hours: int = 24) -> dict:
     errors and timeouts are counted in `by_status` instead, and a cache hit takes milliseconds,
     which would make the model's real latency look better than it is.
     """
-    since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    since = (datetime.now(UTC) - timedelta(hours=hours)).isoformat()
     with _connect() as db:
         rows = db.execute(
             "SELECT status, model, latency_ms, rounds, tool_calls, input_tokens, output_tokens, cached"

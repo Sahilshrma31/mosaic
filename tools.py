@@ -139,7 +139,7 @@ def rank(query: str, mails: list[dict], max_results: int) -> list[dict]:
     query_terms = terms(query)
     expanded = {t for q in query_terms for t in RELATED_TERMS.get(q, ())} - query_terms
     headlines = [terms(f"{mail['from']} {mail['subject']}") for mail in mails]
-    mail_terms = [headline | terms(mail["body"]) for headline, mail in zip(headlines, mails)]
+    mail_terms = [headline | terms(mail["body"]) for headline, mail in zip(headlines, mails, strict=True)]
     found_in = {t: sum(t in text for text in mail_terms) for t in query_terms | expanded}
     weight = {t: math.log(1 + len(mails) / count) * (EXPANSION_WEIGHT if t in expanded else 1)
               for t, count in found_in.items() if count}
@@ -156,7 +156,7 @@ def rank(query: str, mails: list[dict], max_results: int) -> list[dict]:
         return t in headlines[scored[p][2]]
 
     picked: list[int] = []  # positions in `scored`
-    for t in sorted(query_terms & weight.keys(), key=weight.get, reverse=True):
+    for t in sorted(query_terms & weight.keys(), key=lambda t: weight[t], reverse=True):
         if len(picked) == max_results:
             break
         if any(headline_has(p, t) for p in picked):

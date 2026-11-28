@@ -7,7 +7,7 @@ best ones with the exact scoring the mock search uses.
 """
 
 import base64
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
@@ -67,7 +67,7 @@ def _flatten(message: dict) -> dict:
         date = parsedate_to_datetime(headers["date"]).isoformat()
     except (KeyError, TypeError, ValueError):
         # No usable Date header: fall back to when Gmail received the mail (ms since epoch).
-        date = datetime.fromtimestamp(int(message["internalDate"]) / 1000, tz=timezone.utc).isoformat()
+        date = datetime.fromtimestamp(int(message["internalDate"]) / 1000, tz=UTC).isoformat()
     return {
         "id": message["id"],
         "thread_id": message["threadId"],

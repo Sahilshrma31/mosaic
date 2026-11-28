@@ -435,7 +435,9 @@ def _system_prompt(today: date | None = None) -> str:
     )
 
 
-def _configs(hub: ToolHub, today: date | None = None) -> tuple[types.GenerateContentConfig, types.GenerateContentConfig]:
+def _configs(
+    hub: ToolHub, today: date | None = None
+) -> tuple[types.GenerateContentConfig, types.GenerateContentConfig]:
     """Build the normal config (tools on) and the last-step config (tools off) for one question.
 
     Built per question, not once at import, because the system prompt carries today's date
@@ -453,7 +455,9 @@ def _configs(hub: ToolHub, today: date | None = None) -> tuple[types.GenerateCon
             "system_instruction": system_prompt
             + "\n- You cannot call tools any more. Answer now with the evidence you already have,"
             " and briefly say what you could not check.",
-            "tool_config": types.ToolConfig(function_calling_config=types.FunctionCallingConfig(mode="NONE")),
+            "tool_config": types.ToolConfig(
+                function_calling_config=types.FunctionCallingConfig(mode=types.FunctionCallingConfigMode.NONE)
+            ),
         }
     )
     return config, final_step_config
@@ -638,8 +642,12 @@ async def _run_loop(
             answer, sources = evidence.finalize(response.text or "")
             return AgentReply(answer, sources, plan, trace, model, actions, usage=usage)
 
-        # Keep the model's own turn (its function calls) in the history, unchanged.
-        contents.append(response.candidates[0].content)
+        # Keep the model's own turn (its function calls) in the history, unchanged. Should the
+        # response carry no candidate content, the turn is rebuilt from the calls themselves.
+        model_turn = response.candidates[0].content if response.candidates else None
+        contents.append(model_turn or types.Content(
+            role="model", parts=[types.Part(function_call=call) for call in response.function_calls]
+        ))
 
         # Run every requested tool and send all the results back in one turn.
         result_parts = []
@@ -655,7 +663,7 @@ async def _run_loop(
             elif call.name == "propose_status_update":
                 result = _propose_update(args, evidence, actions, conversation_id, student_text)
             else:
-                result = evidence.tag(await hub.call(call.name, args))
+                result = evidence.tag(await hub.call(call.name or "", args))
             summary = _summary(result)
             usage["tool_calls"] += 1
             log.info("round %d: %s(%s) -> %s", step, call.name, _format_args(args), summary)
@@ -733,8 +741,8 @@ def _propose_update(args: dict, evidence: EvidenceRegistry, actions: list[dict],
     mail = evidence.get(args["evidence_cite"]) if cited_mail else None
     suspicious = cited_mail and mail is not None and evidence.numbers_of(mail) in evidence.suspicious
     problem = _proposal_problem(row, new_status, mail, cited_mail, suspicious, student_text)
-    if problem:
-        return {"error": problem}
+    if problem or row is None:  # _proposal_problem already refuses a missing row
+        return {"error": problem or "row_cite must be the cite number of a Notion application row."}
 
     if not any(a["title"] == row["company"] and a["to_status"] == new_status for a in actions):
         action_id = memory.create_action(conversation_id, row["id"], row["company"], row["status"], new_status)
@@ -770,7 +778,8 @@ async def decide_action(action_id: str, conversation_id: str, approve: bool, hub
         return {"state": "failed", "message": "Couldn't read the tracker, so nothing was changed. Please try again."}
     if current.get("status") != action["from_status"]:
         memory.finish_action(action_id, "stale")
-        return {"state": "stale", "message": f"{action['title']} is now {current.get('status')} in Notion, so nothing was changed."}
+        message = f"{action['title']} is now {current.get('status')} in Notion, so nothing was changed."
+        return {"state": "stale", "message": message}
 
     saved = False
     if not DEMO_MODE:
@@ -785,7 +794,8 @@ async def decide_action(action_id: str, conversation_id: str, approve: bool, hub
     memory.finish_action(action_id, "applied")
     if saved:
         return {"state": "applied", "message": f"Updated {action['title']} to {action['to_status']} in Notion."}
-    return {"state": "applied", "message": "This is sample data, so nothing was really saved. With live data, Notion is updated here."}
+    return {"state": "applied",
+            "message": "This is sample data, so nothing was really saved. With live data, Notion is updated here."}
 
 
 def _format_args(args: dict) -> str:
