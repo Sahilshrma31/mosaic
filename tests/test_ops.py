@@ -237,3 +237,21 @@ def test_a_server_that_cannot_restart_gives_a_readable_error(monkeypatch):
     second = asyncio.run(hub.call("search_emails", {"query": "swiggy"}))
     assert "unavailable right now" in first["error"] and "unavailable right now" in second["error"]
     assert hub.restarts == 0
+
+
+# ---- cross-site requests ----
+
+def test_a_cross_site_form_post_cannot_approve_an_update():
+    """CSRF: another site can make the browser send a text/plain POST without a CORS preflight.
+    FastAPI only reads JSON bodies sent as JSON, so such a request is rejected before any code runs."""
+    body = '{"conversation_id": "chat-1", "approve": true}'
+    response = client.post("/actions/some-id", content=body, headers={"Content-Type": "text/plain"})
+    assert response.status_code == 422
+
+
+def test_no_cross_origin_access_is_granted():
+    """A JSON request from another site needs a CORS preflight, and the server grants none."""
+    preflight = client.options("/actions/some-id", headers={
+        "Origin": "https://evil.example", "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type"})
+    assert "access-control-allow-origin" not in preflight.headers
