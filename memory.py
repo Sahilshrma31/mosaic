@@ -13,13 +13,18 @@ Each function opens its own short connection: SQLite is a single local file, con
 cheap, and it keeps the functions safe to call from any request.
 """
 
+import asyncio
+import functools
 import math
 import sqlite3
+import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 DB_FILE = Path(__file__).parent / "mosaic.db"
 
@@ -34,17 +39,48 @@ ACTION_TTL = timedelta(hours=1)
 RUNS_RETENTION = timedelta(days=30)
 
 
+# The writer thread (see write()) keeps one connection open for the life of the process. In WAL
+# mode, closing the *last* connection to a database checkpoints the log into the main file and
+# fsyncs it: when every write opened and closed its own connection, each write paid for a
+# checkpoint (1.5 ms instead of 0.13 ms). With this one always open, no other close is the last.
+_writer_state = threading.local()
+
+
+def _writer_connection() -> sqlite3.Connection:
+    """The writer thread's long-lived connection, reopened if DB_FILE changed (as tests do)."""
+    if getattr(_writer_state, "path", None) != DB_FILE:
+        if getattr(_writer_state, "db", None) is not None:
+            _writer_state.db.close()
+        _writer_state.db = sqlite3.connect(DB_FILE, timeout=5)
+        _writer_state.db.execute("PRAGMA synchronous=NORMAL")
+        _writer_state.path = DB_FILE
+    return _writer_state.db
+
+
 @contextmanager
 def _connect() -> Iterator[sqlite3.Connection]:
-    """A connection for one unit of work: committed on success, rolled back on error, always closed.
+    """A connection for one unit of work: committed on success, rolled back on error.
+
+    On the writer thread this is its long-lived connection; everywhere else a fresh one that
+    is always closed afterwards.
 
     `with sqlite3.connect(...) as db:` only commits or rolls back: it never closes the
     connection, so each call would leave an open file handle behind until garbage collection.
     The timeout makes a writer wait up to 5s for another writer's lock instead of failing at once.
+
+    synchronous=NORMAL: in WAL mode (set in init) a commit no longer waits for an fsync to
+    disk; the WAL is synced at checkpoints instead. A crash can lose the last few commits but
+    never corrupts the file, a fair trade for chat history and metrics.
     """
-    db = sqlite3.connect(DB_FILE, timeout=5)
-    try:
+    if getattr(_writer_state, "is_writer", False):
+        db = _writer_connection()
         with db:  # commit on success, rollback on exception
+            yield db
+        return
+    db = sqlite3.connect(DB_FILE, timeout=5)
+    db.execute("PRAGMA synchronous=NORMAL")
+    try:
+        with db:
             yield db
     finally:
         db.close()
@@ -54,6 +90,22 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+# Every write from the async code goes through this one thread. SQLite allows one writer at a
+# time; with many threads writing at once, the losers sleep in SQLite's busy handler (1, 2, 5,
+# 10 ms...), which showed up as tail latency in the load test. One writer thread turns that
+# contention into a short queue, and keeps the writes off the event loop.
+def _mark_writer() -> None:
+    _writer_state.is_writer = True
+
+
+_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite-writer", initializer=_mark_writer)
+
+
+async def write(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Run one of this module's write functions on the writer thread and wait for it."""
+    return await asyncio.get_running_loop().run_in_executor(_writer, functools.partial(fn, *args, **kwargs))
+
+
 def ping() -> None:
     """Raise if the database can't be read (used by the /readyz check)."""
     with _connect() as db:
@@ -61,8 +113,15 @@ def ping() -> None:
 
 
 def init() -> None:
-    """Create the tables if they don't exist yet. Safe to call on every startup."""
+    """Create the tables if they don't exist yet. Safe to call on every startup.
+
+    Also switches the file to write-ahead logging (WAL), which is stored in the file itself:
+    readers no longer block the writer or each other, and commits are much cheaper. Under a
+    load test of 200 concurrent questions, the default journal's per-commit fsyncs were most of
+    the server's overhead.
+    """
     with _connect() as db:
+        db.execute("PRAGMA journal_mode=WAL")
         db.execute(
             """CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY,
@@ -111,6 +170,16 @@ def init() -> None:
         db.execute("CREATE INDEX IF NOT EXISTS runs_by_time ON runs (created_at)")
         cutoff = (datetime.now(UTC) - RUNS_RETENTION).isoformat()
         db.execute("DELETE FROM runs WHERE created_at < ?", (cutoff,))
+
+
+def add_turn(conversation_id: str, question: str, answer: str) -> None:
+    """Save a question and its answer together, in one transaction (one commit instead of two)."""
+    now = _now()
+    with _connect() as db:
+        db.executemany(
+            "INSERT INTO messages (conversation_id, role, content, created_at) VALUES (?, ?, ?, ?)",
+            [(conversation_id, "user", question, now), (conversation_id, "assistant", answer, now)],
+        )
 
 
 def add_message(conversation_id: str, role: str, content: str) -> None:

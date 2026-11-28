@@ -642,20 +642,24 @@ async def run_agent(
         raise
     finally:
         elapsed_ms = round((time.perf_counter() - started) * 1000)
-        _record(reply, elapsed_ms, cancelled)
+        await _record(reply, elapsed_ms, cancelled)
     reply.elapsed_ms = elapsed_ms
     return reply
 
 
-def _record(reply: AgentReply | None, elapsed_ms: int, cancelled: bool = False) -> None:
-    """Log one finished question and store its metrics. `reply` is None when it raised."""
+async def _record(reply: AgentReply | None, elapsed_ms: int, cancelled: bool = False) -> None:
+    """Log one finished question and store its metrics. `reply` is None when it raised.
+
+    The write runs on memory's writer thread: SQLite is synchronous, and on the event loop
+    every commit would hold up all the other questions being answered meanwhile.
+    """
     status = "cancelled" if cancelled else reply.status if reply else "error"
     usage = reply.usage if reply else {}
     fields = {"status": status, "model": reply.model if reply else "", "latency_ms": elapsed_ms, **usage}
     log.log(logging.ERROR if status == "error" else logging.INFO, "question finished: %s in %dms", status, elapsed_ms,
             extra={"fields": fields})
     try:
-        memory.record_run(status=status, model=fields["model"], latency_ms=elapsed_ms, **usage)
+        await memory.write(memory.record_run, status=status, model=fields["model"], latency_ms=elapsed_ms, **usage)
     except Exception:
         log.exception("could not record run metrics")
 
@@ -698,8 +702,7 @@ async def _answer(
             log.warning("model %s out of free-tier quota (429), trying the next model", model)
         else:
             if conversation_id:
-                memory.add_message(conversation_id, "user", question)
-                memory.add_message(conversation_id, "assistant", reply.answer)
+                await memory.write(memory.add_turn, conversation_id, question, reply.answer)
             return reply
         if i + 1 < len(MODELS):
             await _emit(on_event, {"type": "retry"})

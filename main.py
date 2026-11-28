@@ -365,10 +365,9 @@ async def _ask(request: "ChatRequest", on_event=None) -> AgentReply:
     if key and (hit := answer_cache.cache.get(key)):
         started = time.perf_counter()
         if request.conversation_id:
-            memory.add_message(request.conversation_id, "user", request.question)
-            memory.add_message(request.conversation_id, "assistant", hit.answer)
+            await memory.write(memory.add_turn, request.conversation_id, request.question, hit.answer)
         reply = replace(hit, cached=True, elapsed_ms=round((time.perf_counter() - started) * 1000))
-        memory.record_run(status="ok", model=reply.model, latency_ms=reply.elapsed_ms, cached=True)
+        await memory.write(memory.record_run, status="ok", model=reply.model, latency_ms=reply.elapsed_ms, cached=True)
         log.info("answered from cache", extra={"fields": {"cached": True}})
         return reply
     if agent.DEMO_MODE and not _take_demo_slot():

@@ -74,3 +74,26 @@ def test_a_failed_write_is_rolled_back(temp_memory):
         db.execute("INSERT INTO memories (fact, created_at) VALUES ('half-done', 'now')")
         raise RuntimeError("crash in the middle of a unit of work")
     assert temp_memory.all_facts() == []
+
+
+def test_writes_go_through_one_long_lived_writer_connection(temp_memory):
+    """The writer thread reuses its connection: closing a WAL database's last connection
+    checkpoints it, which made every write ten times slower when each one reconnected."""
+    import asyncio
+
+    async def scenario():
+        first = await temp_memory.write(lambda: id(temp_memory._writer_connection()))
+        await temp_memory.write(temp_memory.add_turn, "chat-1", "When is my Razorpay interview?", "28 Oct.")
+        second = await temp_memory.write(lambda: id(temp_memory._writer_connection()))
+        return first, second
+
+    first, second = asyncio.run(scenario())
+    assert first == second
+    assert temp_memory.recent_history("chat-1") == [
+        ("user", "When is my Razorpay interview?"), ("assistant", "28 Oct."),
+    ]
+
+
+def test_the_database_uses_write_ahead_logging(temp_memory):
+    with temp_memory._connect() as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
