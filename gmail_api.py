@@ -12,7 +12,7 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 from gmail_auth import get_gmail_service
-from tools import rank, words
+from tools import rank, search_words
 
 # Candidates fetched per query word before ranking. Gmail returns matches newest first, not by
 # relevance. One shared OR query of 15 let common words ("intern", "application") fill every
@@ -132,7 +132,9 @@ def search(query: str, max_results: int = 5) -> list[dict]:
     Two round trips in total: one batch of per-word searches for candidate ids, then one
     batch that fetches all those messages.
     """
-    query_words = sorted(words(query))
+    # The student's words plus related ones ("rejection" also fetches mails saying "regret"):
+    # Gmail matches whole words only, so a mail can't be ranked unless some word fetched it.
+    query_words = search_words(query)
     if not query_words:
         return []
 
