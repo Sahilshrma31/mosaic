@@ -1,5 +1,7 @@
 # Mosaic
 
+[![CI](https://github.com/Sahilshrma31/mosaic/actions/workflows/ci.yml/badge.svg)](https://github.com/Sahilshrma31/mosaic/actions/workflows/ci.yml)
+
 An agentic RAG assistant for students. Mosaic searches Gmail and Notion through custom MCP servers, breaks big questions into smaller ones, answers with sources you can check, and remembers context across chats.
 
 **Measured on a 25-case eval set: 96% answer accuracy (24/25) and 95% citation accuracy (21/22).** [How that was measured, and its limits.](#evaluation)
@@ -55,10 +57,25 @@ For each question, the agent:
 | **One MCP server per data source** | The agent discovers tools with `list_tools` and never imports them. Adding a source means writing a server and adding one line to `SERVERS`. |
 | **Retrieval at question time, no index** | Answers reflect the current state of Gmail and Notion, at the cost of some latency per question. |
 | **The code owns citations** | The model only sees numbered evidence and repeats the numbers. Numbers that match no evidence are dropped, and URLs always come from the code, so the model can't invent a source link. |
-| **Ranking with IDF weights and per-word coverage** | Gmail ANDs keywords, so multi-word queries returned nothing. Mosaic fetches candidates per word and re-ranks them, so a rare word like "swiggy" outweighs a common one like "intern", and each company in a combined query keeps a slot. |
+| **Ranking with IDF weights and per-word coverage** | Gmail ANDs keywords, so multi-word queries returned nothing. Mosaic fetches candidates per word and re-ranks them, so a rare word like "swiggy" outweighs a common one like "intern", and each company in a combined query keeps a slot. Light stemming and a domain synonym list let "rejection" find a mail that says "we regret"; a retrieval eval measures each change. |
 | **Planning as a local tool** | `plan` records sub-questions without an extra LLM call, which matters on a free-tier quota. |
 | **Two memory layers** | Short-term memory replays the last 6 questions and answers, without tool results, to save context. Long-term facts are saved by the model through a `remember` tool. |
 | **Mock and live backends with the same data shapes** | One environment variable switches between them. Evals need fixed data with known answers, and live mode needs real data. |
+
+## Reliability and operations
+
+An answer takes several model calls and tool calls, any of which can be slow or fail, so every layer has a limit and every failure has a defined outcome.
+
+| Concern | What Mosaic does |
+|---|---|
+| **A model is down or out of quota** | Falls back through four Gemini models on 5xx, 429 and network timeouts. The question restarts on the next model, so one answer never mixes two models |
+| **A question runs too long** | A 150s deadline covers the whole answer, fallbacks included, and each tool call has its own 30s timeout. A timed-out tool returns an error the model can work around |
+| **The student stops waiting** | The Stop button closes the stream, and the server cancels the agent so it stops spending quota. Stops are recorded as `cancelled`, not as errors |
+| **One visitor floods the demo** | A per-IP token bucket (5 questions, refilling at 5 a minute) answers `429` with `Retry-After`. A daily cap protects the shared free quota |
+| **Repeated questions** | On sample data, the first answer to a question is cached for 24 hours, so a repeat costs no model call. Never on live data, follow-ups or answers with a pending update |
+| **Debugging one slow answer** | Every log line carries a request id (JSON logs in production), and every question records its latency, rounds, tool calls and tokens |
+| **Is it healthy?** | `/healthz` for liveness. `/readyz` returns 503 until the MCP servers are connected, the database is readable and an API key is set. `/stats` reports p50/p95 latency, error rate, tokens and cache hits, with no question text stored |
+| **Browser-side attacks** | A strict Content-Security-Policy (only same-origin scripts), `X-Frame-Options: DENY` and `nosniff` on every response |
 
 ## Security
 
@@ -105,12 +122,26 @@ Raw results are in [`evals/`](evals/).
 
 **Not measured yet:** these numbers were taken before the security rules and tracker updates were added, and the prompt has changed since. The set now also has 2 action cases and 5 prompt-injection attacks, including a subtle mail that a filter doesn't catch. Attacks are scored separately by outcome: a planted memory or a forbidden update fails the case, even if the answer looks fine. None of these 7 cases has run against a real model yet.
 
+### Retrieval
+
+The answer eval can't tell a search that missed the mail from a model that misread it, so search is also measured on its own: 55 labelled queries, no model calls, milliseconds to run (`python evals/retrieval_eval.py`).
+
+| Query set | Mosaic | Exact words only | Word count |
+|---|---|---|---|
+| **Observed**: 35 queries the model really sent, from eval traces | **100%** | 98.1% | 97.4% |
+| **Held-out**: 12 queries written before stemming and expansion | **91.7%** | 91.7% | 91.7% |
+| **Paraphrase**: 8 queries whose words differ from the mail's | 100% | 58.3% | 58.3% |
+
+Recall@5: the share of a query's relevant mails that reach the top 5, the number the agent gets. "Word count" is the original ranker (one point per matching word); "exact words" adds IDF weights and per-word coverage; "Mosaic" adds truncation stemming and a small domain synonym list at half weight.
+
+The paraphrase set is the one the synonym list was written against, so its 100% overstates the gain; the held-out set, never used for tuning, shows no gain and no regression. The observed set runs in CI as a regression gate: a ranking change that loses any of those queries fails the build.
+
 ## Known limitations
 
-- **Search is lexical.** It can miss paraphrases, such as "not moving forward" for "rejected". The agent compensates by choosing keywords and retrying.
+- **Search is lexical.** Stemming and a small domain synonym list cover common paraphrases ("rejection" finds "we regret"), but a phrase outside that list, like "turned down", is still missed. The agent compensates by choosing keywords and retrying; embeddings would generalise further.
 - **Prompt injection resistance isn't measured yet.** The code limits above are unit-tested with a scripted model, but the attack evals haven't run on a real one. A mail stating a false fact can still mislead an answer, even though it can't change your data.
 - **The agent doesn't always search everything.** It can answer from a stale tracker without checking email.
-- **Long-term memory has no "forget" yet**, and every saved fact goes into the prompt.
+- **Every saved fact goes into the prompt.** That's fine for a handful of facts; past that, they'd need retrieval too. Facts can be forgotten from the side panel.
 - **Free-tier limits apply:** about 20 requests per model per day, and some models are slow under load.
 
 ## Running it
@@ -132,6 +163,10 @@ Open <http://localhost:8000>. By default Mosaic runs on the sample data in `mock
 | `python evals/run_eval.py` | Runs the eval set. It spends Gemini quota and resumes if the quota runs out |
 | `python evals/run_eval.py --report` | Prints the saved results |
 | `npm install && npm run build` | Rebuilds the frontend after changing `frontend/*.ts` |
+| `python evals/retrieval_eval.py` | Scores search alone on 55 labelled queries, with no LLM calls |
+| `ruff check . && mypy` | Lint and type check (`pip install -r requirements-dev.txt`) |
+
+CI runs the lint, type check, tests and retrieval gate on every push, and checks that the committed JavaScript matches the TypeScript.
 
 ### Connecting live Gmail and Notion
 
@@ -147,6 +182,29 @@ Approved tracker updates are written to Notion only in live mode. Sample data ne
 
 `MOSAIC_DEMO=1` makes the app safe to share with strangers: long-term memory is off, `/memories` is hidden, tracker updates are never written, and questions are capped per day (`MOSAIC_DEMO_DAILY_LIMIT`, default 15). A public deployment should use `MOSAIC_DATA=mock`, so no Gmail or Notion credentials are on the server.
 
+### Deploying
+
+The public demo needs only a Gemini API key; it runs on sample data, so no Gmail or Notion credentials are on the server.
+
+- **Render:** `render.yaml` is a Blueprint. In Render, choose New > Blueprint and paste the API key when asked.
+- **Docker:** `docker build -t mosaic . && docker run -p 8000:8000 -e GEMINI_API_KEY=... mosaic`. The image runs as a non-root user in demo mode, with JSON logs and a health check.
+
+Behind a proxy, run uvicorn with `--proxy-headers` (both setups do), so the rate limit sees visitors' addresses.
+
+## API
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /chat/stream` | Ask a question; Server-Sent Events with live steps, then the answer |
+| `POST /chat` | The same answer as one JSON response (used by the evals) |
+| `POST /actions/{id}` | Approve or decline a proposed tracker update |
+| `GET /memories`, `DELETE /memories/{id}` | List or forget long-term facts (hidden in the demo) |
+| `GET /stats?hours=24` | Latency percentiles, outcomes, tokens and cache hits |
+| `GET /healthz`, `GET /readyz` | Liveness and readiness |
+| `GET /config` | Data mode and the pinned date, for the chat page |
+
+Interactive docs are at `/docs`.
+
 ## Tech stack
 
-Python, FastAPI, Google Gemini (`google-genai`), MCP Python SDK, Gmail API with OAuth, Notion REST API, SQLite, TypeScript, pytest.
+Python, FastAPI, Google Gemini (`google-genai`), MCP Python SDK, Gmail API with OAuth, Notion REST API, SQLite, TypeScript, pytest, ruff, mypy, GitHub Actions, Docker.
