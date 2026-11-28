@@ -65,7 +65,7 @@ def _child_pid(script: str) -> int:
 
     children = subprocess.run(["pgrep", "-P", str(os.getpid())], capture_output=True, text=True).stdout.split()
     for pid in children:
-        command = subprocess.run(["ps", "-o", "command=", "-p", pid], capture_output=True, text=True).stdout
+        command = subprocess.run(["ps", "-ww", "-o", "command=", "-p", pid], capture_output=True, text=True).stdout
         if script in command:
             return int(pid)
     raise AssertionError(f"no child process runs {script}")
