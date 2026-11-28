@@ -19,6 +19,7 @@ interface TraceStep {
   round: number;
   call: string;
   result: string;
+  ms?: number | null; // how long the tool took; null for the agent's own tools
 }
 
 interface ProposedAction {
@@ -326,7 +327,8 @@ function renderTrace(data: ChatResponse): HTMLDivElement {
   const list = el("ol", "trace-steps");
   for (const step of data.trace) {
     const item = el("li");
-    item.append(el("span", "round", `R${step.round}`), el("code", "", step.call), el("span", "result", step.result));
+    const took = step.ms == null ? "" : step.ms >= 1000 ? ` · ${(step.ms / 1000).toFixed(1)}s` : ` · ${step.ms}ms`;
+    item.append(el("span", "round", `R${step.round}`), el("code", "", step.call), el("span", "result", step.result + took));
     list.append(item);
   }
   panel.append(list);

@@ -485,7 +485,7 @@ def _history_contents(conversation_id: str | None) -> list[types.Content]:
 # Receives progress events while a question is being answered, so the page can show live steps
 # instead of a blank wait. Events are small JSON-ready dicts:
 #   {"type": "thinking", "round": 2}                       a model call is starting
-#   {"type": "step", "round": 1, "tool": "search_emails", "args": {...}, "result": "2 results"}
+#   {"type": "step", "round": 1, "tool": "search_emails", "args": {...}, "result": "2 results", "ms": 840}
 #   {"type": "retry"}                                      restarting on the next model
 EventCallback = Callable[[dict], Awaitable[None]]
 
@@ -649,10 +649,20 @@ async def _run_loop(
             role="model", parts=[types.Part(function_call=call) for call in response.function_calls]
         ))
 
-        # Run every requested tool and send all the results back in one turn.
+        # The MCP tools of one round run concurrently: they don't depend on each other, so the
+        # round takes as long as its slowest call instead of the sum of all of them. The
+        # results are then handled in the order the model asked for them, so cite numbers
+        # don't depend on which call happened to finish first.
+        calls = response.function_calls
+        remote = [call for call in calls if call.name not in LOCAL_TOOLS]
+        outcomes = await asyncio.gather(*(_timed_call(hub, call.name or "", call.args or {}) for call in remote))
+        remote_results = {id(call): outcome for call, outcome in zip(remote, outcomes, strict=True)}
+
+        # Send all the results back in one turn.
         result_parts = []
-        for call in response.function_calls:
+        for call in calls:
             args = call.args or {}
+            ms: int | None = None  # how long the tool took; local tools are instant
             if call.name == "plan":
                 plan = [str(q) for q in args.get("sub_questions", [])]
                 result = {"result": "Plan noted. Answer every sub-question, citing the evidence."}
@@ -663,12 +673,15 @@ async def _run_loop(
             elif call.name == "propose_status_update":
                 result = _propose_update(args, evidence, actions, conversation_id, student_text)
             else:
-                result = evidence.tag(await hub.call(call.name or "", args))
+                raw, ms = remote_results[id(call)]
+                result = evidence.tag(raw)
             summary = _summary(result)
             usage["tool_calls"] += 1
-            log.info("round %d: %s(%s) -> %s", step, call.name, _format_args(args), summary)
-            trace.append({"round": step, "call": f"{call.name}({_format_args(args)})", "result": summary})
-            await _emit(on_event, {"type": "step", "round": step, "tool": call.name, "args": args, "result": summary})
+            log.info("round %d: %s(%s) -> %s%s", step, call.name, _format_args(args), summary,
+                     f" in {ms}ms" if ms is not None else "")
+            trace.append({"round": step, "call": f"{call.name}({_format_args(args)})", "result": summary, "ms": ms})
+            await _emit(on_event, {"type": "step", "round": step, "tool": call.name, "args": args,
+                                   "result": summary, "ms": ms})
             result_parts.append(
                 types.Part(function_response=types.FunctionResponse(id=call.id, name=call.name, response=result))
             )
@@ -676,6 +689,18 @@ async def _run_loop(
 
     return AgentReply(STEP_LIMIT_MESSAGE, plan=plan, trace=trace, model=model, actions=actions,
                       status="incomplete", usage=usage)
+
+
+# Tools answered inside the agent loop rather than by an MCP server.
+LOCAL_TOOLS = {"plan", "remember", "propose_status_update"}
+
+
+async def _timed_call(hub: ToolHub, name: str, args: dict) -> tuple[dict, int]:
+    """Run one MCP tool and measure it. hub.call never raises, so one failing tool can't sink
+    the others running beside it in asyncio.gather."""
+    started = time.perf_counter()
+    result = await hub.call(name, args)
+    return result, round((time.perf_counter() - started) * 1000)
 
 
 def _add_usage(usage: dict, response: types.GenerateContentResponse) -> None:

@@ -239,6 +239,7 @@ class TraceStep(BaseModel):
     round: int
     call: str
     result: str
+    ms: int | None = None  # how long the tool took (None for the agent's own tools, like plan)
 
 
 class ActionEvidence(BaseModel):
