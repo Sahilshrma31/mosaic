@@ -35,12 +35,27 @@ BASE_DIR = Path(__file__).parent
 # server and adding its script here; the loop below doesn't change.
 SERVERS = ["gmail_server.py", "notion_server.py"]
 
-# The SDK silently retries failed requests with growing waits, which can take minutes on an
-# overloaded model. Fail fast instead (60s timeout, 2 attempts) so the fallback model can step in.
-client = genai.Client(
-    api_key=os.getenv("GEMINI_API_KEY"),
-    http_options=types.HttpOptions(timeout=60_000, retry_options=types.HttpRetryOptions(attempts=2)),
-)
+# The Gemini client, created on first use by _gemini(). Tests replace it with a fake.
+client: genai.Client | None = None
+
+
+def _gemini() -> genai.Client:
+    """The Gemini client, created the first time the model is called.
+
+    Not at import time: the SDK refuses to build a client without an API key, and code that
+    never calls the model (the test suite, CI, `run_eval.py --report`, a fresh clone with no
+    .env yet) must still be able to import this module.
+
+    The SDK silently retries failed requests with growing waits, which can take minutes on an
+    overloaded model. Fail fast instead (60s timeout, 2 attempts) so the fallback model can step in.
+    """
+    global client
+    if client is None:
+        client = genai.Client(
+            api_key=os.getenv("GEMINI_API_KEY"),
+            http_options=types.HttpOptions(timeout=60_000, retry_options=types.HttpRetryOptions(attempts=2)),
+        )
+    return client
 
 # Tried in order. Each model has its own free-tier quota (20 requests/day), so this chain gives
 # ~80 requests a day instead of 20. The lite models were 10x slower under daytime load, so
@@ -609,7 +624,7 @@ async def _run_loop(
     for step in range(1, MAX_STEPS + 1):
         step_config = final_step_config if step == MAX_STEPS else config
         await _emit(on_event, {"type": "thinking", "round": step})
-        response = await client.aio.models.generate_content(model=model, contents=contents, config=step_config)
+        response = await _gemini().aio.models.generate_content(model=model, contents=contents, config=step_config)
         _add_usage(usage, response)
 
         if not response.function_calls:

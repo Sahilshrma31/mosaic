@@ -47,11 +47,19 @@ def test_the_pages_carry_the_csp():
 # ---- health checks ----
 
 def test_readyz_is_503_until_the_mcp_servers_are_connected(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     response = client.get("/readyz")  # the test client never runs the lifespan, so no servers
     assert response.status_code == 503
-    assert response.json()["checks"] == {"mcp": False, "database": True}
+    assert response.json()["checks"] == {"mcp": False, "gemini_key": True, "database": True}
     monkeypatch.setattr(main.hub, "_route", {"search_emails": object()})
     assert client.get("/readyz").status_code == 200
+
+
+def test_readyz_is_503_without_a_gemini_key(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(main.hub, "_route", {"search_emails": object()})
+    response = client.get("/readyz")
+    assert response.status_code == 503 and response.json()["checks"]["gemini_key"] is False
 
 
 # ---- input validation ----

@@ -53,6 +53,8 @@ async def lifespan(app: FastAPI):
     between reuses the same open connections instead of launching new server processes.
     """
     memory.init()
+    if not os.getenv("GEMINI_API_KEY"):
+        log.error("GEMINI_API_KEY is not set: every question will fail until it is (see /readyz)")
     await hub.start()
     log.info("mosaic ready: data=%s demo=%s", DATA_MODE, agent.DEMO_MODE)
     yield
@@ -186,8 +188,9 @@ def healthz() -> dict:
 @app.get("/readyz")
 def readyz() -> JSONResponse:
     """Readiness: can this instance answer questions right now? 503 until the MCP servers are
-    connected, or if the database can't be read, so a load balancer sends traffic elsewhere."""
-    checks = {"mcp": hub.ready}
+    connected, if the database can't be read, or if there's no Gemini API key, so a load
+    balancer sends traffic elsewhere and a misconfigured deploy is caught before users are."""
+    checks = {"mcp": hub.ready, "gemini_key": bool(os.getenv("GEMINI_API_KEY"))}
     try:
         memory.ping()
         checks["database"] = True

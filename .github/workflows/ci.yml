@@ -1,0 +1,39 @@
+# Runs on every push and pull request. No secrets are needed: the tests fake the model and run
+# on mock data, so CI never spends Gemini quota or touches anyone's Gmail or Notion.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  backend:
+    name: Tests and retrieval eval
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Unit, API and security tests (includes the retrieval regression gate)
+        run: python -m pytest -q
+      - name: Retrieval eval report
+        run: python evals/retrieval_eval.py
+
+  frontend:
+    name: TypeScript build is committed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      # static/*.js is served as committed (the server has no Node), so a .ts change without
+      # a rebuild would ship stale JavaScript. Fail if the build changed any committed file.
+      - name: Compiled JavaScript matches the TypeScript sources
+        run: git diff --exit-code static/
