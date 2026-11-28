@@ -1,0 +1,21 @@
+# Tool settings only (pytest is configured in pytest.ini). Run:
+#   .venv/bin/ruff check .        lint
+#   .venv/bin/mypy                type check
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["node_modules", "static"]
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, import order, bugbear, pyupgrade, simplify
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["agent.py", "main.py", "memory.py", "tools.py", "answer_cache.py", "ratelimit.py", "observability.py",
+         "gmail_api.py", "gmail_auth.py", "notion_api.py", "gmail_server.py", "notion_server.py"]
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+check_untyped_defs = true

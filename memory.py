@@ -6,16 +6,25 @@ Two kinds:
 - Long-term: lasting facts about the student, e.g. "Google is the student's dream company"
   (table `memories`), shared by every conversation and added to the system prompt.
 
-Also holds proposed Notion updates waiting for the student's approval (table `pending_actions`).
+Also holds proposed Notion updates waiting for the student's approval (table `pending_actions`),
+and one row of metrics per answered question (table `runs`), which /stats summarises.
 
 Each function opens its own short connection: SQLite is a single local file, connecting is
 cheap, and it keeps the functions safe to call from any request.
 """
 
+import asyncio
+import functools
+import math
 import sqlite3
+import threading
 import uuid
-from datetime import datetime, timedelta, timezone
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 DB_FILE = Path(__file__).parent / "mosaic.db"
 
@@ -26,18 +35,93 @@ HISTORY_TURNS = 6
 # How long a proposed Notion update can still be approved.
 ACTION_TTL = timedelta(hours=1)
 
+# Metrics older than this are deleted at startup, so the table can't grow forever.
+RUNS_RETENTION = timedelta(days=30)
 
-def _connect() -> sqlite3.Connection:
-    return sqlite3.connect(DB_FILE)
+
+# The writer thread (see write()) keeps one connection open for the life of the process. In WAL
+# mode, closing the *last* connection to a database checkpoints the log into the main file and
+# fsyncs it: when every write opened and closed its own connection, each write paid for a
+# checkpoint (1.5 ms instead of 0.13 ms). With this one always open, no other close is the last.
+_writer_state = threading.local()
+
+
+def _writer_connection() -> sqlite3.Connection:
+    """The writer thread's long-lived connection, reopened if DB_FILE changed (as tests do)."""
+    if getattr(_writer_state, "path", None) != DB_FILE:
+        if getattr(_writer_state, "db", None) is not None:
+            _writer_state.db.close()
+        _writer_state.db = sqlite3.connect(DB_FILE, timeout=5)
+        _writer_state.db.execute("PRAGMA synchronous=NORMAL")
+        _writer_state.path = DB_FILE
+    return _writer_state.db
+
+
+@contextmanager
+def _connect() -> Iterator[sqlite3.Connection]:
+    """A connection for one unit of work: committed on success, rolled back on error.
+
+    On the writer thread this is its long-lived connection; everywhere else a fresh one that
+    is always closed afterwards.
+
+    `with sqlite3.connect(...) as db:` only commits or rolls back: it never closes the
+    connection, so each call would leave an open file handle behind until garbage collection.
+    The timeout makes a writer wait up to 5s for another writer's lock instead of failing at once.
+
+    synchronous=NORMAL: in WAL mode (set in init) a commit no longer waits for an fsync to
+    disk; the WAL is synced at checkpoints instead. A crash can lose the last few commits but
+    never corrupts the file, a fair trade for chat history and metrics.
+    """
+    if getattr(_writer_state, "is_writer", False):
+        db = _writer_connection()
+        with db:  # commit on success, rollback on exception
+            yield db
+        return
+    db = sqlite3.connect(DB_FILE, timeout=5)
+    db.execute("PRAGMA synchronous=NORMAL")
+    try:
+        with db:
+            yield db
+    finally:
+        db.close()
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
+
+
+# Every write from the async code goes through this one thread. SQLite allows one writer at a
+# time; with many threads writing at once, the losers sleep in SQLite's busy handler (1, 2, 5,
+# 10 ms...), which showed up as tail latency in the load test. One writer thread turns that
+# contention into a short queue, and keeps the writes off the event loop.
+def _mark_writer() -> None:
+    _writer_state.is_writer = True
+
+
+_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite-writer", initializer=_mark_writer)
+
+
+async def write(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Run one of this module's write functions on the writer thread and wait for it."""
+    return await asyncio.get_running_loop().run_in_executor(_writer, functools.partial(fn, *args, **kwargs))
+
+
+def ping() -> None:
+    """Raise if the database can't be read (used by the /readyz check)."""
+    with _connect() as db:
+        db.execute("SELECT 1 FROM messages LIMIT 1").fetchall()
 
 
 def init() -> None:
-    """Create the tables if they don't exist yet. Safe to call on every startup."""
+    """Create the tables if they don't exist yet. Safe to call on every startup.
+
+    Also switches the file to write-ahead logging (WAL), which is stored in the file itself:
+    readers no longer block the writer or each other, and commits are much cheaper. Under a
+    load test of 200 concurrent questions, the default journal's per-commit fsyncs were most of
+    the server's overhead.
+    """
     with _connect() as db:
+        db.execute("PRAGMA journal_mode=WAL")
         db.execute(
             """CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY,
@@ -66,6 +150,35 @@ def init() -> None:
                 state TEXT NOT NULL,
                 created_at TEXT NOT NULL
             )"""
+        )
+        # No question text and no conversation id: the metrics say how the system behaves,
+        # not what anyone asked, so /stats can be shown without exposing anybody's data.
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS runs (
+                id INTEGER PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                status TEXT NOT NULL,
+                model TEXT NOT NULL,
+                latency_ms INTEGER NOT NULL,
+                rounds INTEGER NOT NULL,
+                tool_calls INTEGER NOT NULL,
+                input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL,
+                cached INTEGER NOT NULL
+            )"""
+        )
+        db.execute("CREATE INDEX IF NOT EXISTS runs_by_time ON runs (created_at)")
+        cutoff = (datetime.now(UTC) - RUNS_RETENTION).isoformat()
+        db.execute("DELETE FROM runs WHERE created_at < ?", (cutoff,))
+
+
+def add_turn(conversation_id: str, question: str, answer: str) -> None:
+    """Save a question and its answer together, in one transaction (one commit instead of two)."""
+    now = _now()
+    with _connect() as db:
+        db.executemany(
+            "INSERT INTO messages (conversation_id, role, content, created_at) VALUES (?, ?, ?, ?)",
+            [(conversation_id, "user", question, now), (conversation_id, "assistant", answer, now)],
         )
 
 
@@ -105,6 +218,18 @@ def all_facts() -> list[str]:
         return [row[0] for row in db.execute("SELECT fact FROM memories ORDER BY id")]
 
 
+def fact_items() -> list[dict]:
+    """Every long-term fact with its id, oldest first, so a single one can be forgotten."""
+    with _connect() as db:
+        return [{"id": row[0], "fact": row[1]} for row in db.execute("SELECT id, fact FROM memories ORDER BY id")]
+
+
+def forget(fact_id: int) -> bool:
+    """Delete one long-term fact. Returns False if there was no fact with that id."""
+    with _connect() as db:
+        return db.execute("DELETE FROM memories WHERE id = ?", (fact_id,)).rowcount == 1
+
+
 def create_action(conversation_id: str, row_id: str, title: str, from_status: str, to_status: str) -> str:
     """Store an update the agent proposed, waiting for the student's decision. Returns its id.
 
@@ -114,7 +239,8 @@ def create_action(conversation_id: str, row_id: str, title: str, from_status: st
     action_id = uuid.uuid4().hex
     with _connect() as db:
         db.execute(
-            "INSERT INTO pending_actions (id, conversation_id, row_id, title, from_status, to_status, state, created_at)"
+            "INSERT INTO pending_actions"
+            " (id, conversation_id, row_id, title, from_status, to_status, state, created_at)"
             " VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
             (action_id, conversation_id, row_id, title, from_status, to_status, _now()),
         )
@@ -128,7 +254,7 @@ def claim_action(action_id: str, conversation_id: str) -> dict | None:
     It must belong to the same conversation and be under ACTION_TTL old: an old card shouldn't
     apply a change based on data that may no longer be true.
     """
-    cutoff = (datetime.now(timezone.utc) - ACTION_TTL).isoformat()
+    cutoff = (datetime.now(UTC) - ACTION_TTL).isoformat()
     with _connect() as db:
         claimed = db.execute(
             "UPDATE pending_actions SET state = 'processing'"
@@ -140,10 +266,75 @@ def claim_action(action_id: str, conversation_id: str) -> dict | None:
         row = db.execute(
             "SELECT id, row_id, title, from_status, to_status FROM pending_actions WHERE id = ?", (action_id,)
         ).fetchone()
-    return dict(zip(("id", "row_id", "title", "from_status", "to_status"), row))
+    return dict(zip(("id", "row_id", "title", "from_status", "to_status"), row, strict=True))
 
 
 def finish_action(action_id: str, state: str) -> None:
     """Record how a claimed action ended: applied, rejected, stale or failed."""
     with _connect() as db:
         db.execute("UPDATE pending_actions SET state = ? WHERE id = ?", (state, action_id))
+
+
+def record_run(status: str, model: str, latency_ms: int, rounds: int = 0, tool_calls: int = 0,
+               input_tokens: int = 0, output_tokens: int = 0, cached: bool = False) -> None:
+    """Store the metrics of one answered question (see agent.run_agent and the answer cache)."""
+    with _connect() as db:
+        db.execute(
+            "INSERT INTO runs (created_at, status, model, latency_ms, rounds, tool_calls, input_tokens,"
+            " output_tokens, cached) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (_now(), status, model, latency_ms, rounds, tool_calls, input_tokens, output_tokens, int(cached)),
+        )
+
+
+def _percentile(sorted_values: list[int], fraction: float) -> int | None:
+    """Nearest-rank percentile of an already sorted list: p95 is the value 95% of runs stay under."""
+    if not sorted_values:
+        return None
+    rank = max(1, math.ceil(len(sorted_values) * fraction))
+    return sorted_values[rank - 1]
+
+
+def run_stats(hours: int = 24) -> dict:
+    """Summarise the runs of the last `hours`: volume, outcomes, latency percentiles and cost.
+
+    Latency percentiles cover answered questions only (status ok or incomplete, not cached):
+    errors and timeouts are counted in `by_status` instead, and a cache hit takes milliseconds,
+    which would make the model's real latency look better than it is.
+    """
+    since = (datetime.now(UTC) - timedelta(hours=hours)).isoformat()
+    with _connect() as db:
+        rows = db.execute(
+            "SELECT status, model, latency_ms, rounds, tool_calls, input_tokens, output_tokens, cached"
+            " FROM runs WHERE created_at >= ?",
+            (since,),
+        ).fetchall()
+    by_status: dict[str, int] = {}
+    by_model: dict[str, int] = {}
+    for status, model, *_ in rows:
+        by_status[status] = by_status.get(status, 0) + 1
+        if model:
+            by_model[model] = by_model.get(model, 0) + 1
+    answered = [row for row in rows if row[0] in ("ok", "incomplete") and not row[7]]
+    latencies = sorted(row[2] for row in answered)
+    total = len(rows)
+    failed = sum(by_status.get(status, 0) for status in ("error", "timeout", "overloaded"))
+    return {
+        "window_hours": hours,
+        "questions": total,
+        "by_status": by_status,
+        "by_model": by_model,
+        "error_rate": round(failed / total, 3) if total else 0.0,
+        "cache_hits": sum(1 for row in rows if row[7]),
+        "latency_ms": {
+            "p50": _percentile(latencies, 0.50),
+            "p95": _percentile(latencies, 0.95),
+            "max": latencies[-1] if latencies else None,
+        },
+        "avg_rounds": round(sum(row[3] for row in answered) / len(answered), 2) if answered else None,
+        "avg_tool_calls": round(sum(row[4] for row in answered) / len(answered), 2) if answered else None,
+        "tokens": {
+            "input": sum(row[5] for row in rows),
+            "output": sum(row[6] for row in rows),
+            "avg_per_answer": round(sum(row[5] + row[6] for row in answered) / len(answered)) if answered else None,
+        },
+    }

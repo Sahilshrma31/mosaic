@@ -8,6 +8,7 @@ each row, and how Notion's nested JSON is flattened back into the same dicts the
 import os
 import time
 from pathlib import Path
+from typing import Any
 
 import httpx
 from dotenv import load_dotenv
@@ -23,7 +24,7 @@ BASE_URL = "https://api.notion.com/v1"
 NOTION_VERSION = "2022-06-28"
 
 # field in our dicts, Notion column name, Notion property type
-DATABASES = {
+DATABASES: dict[str, dict[str, Any]] = {
     "applications": {
         "title": "Applications",
         "env_var": "NOTION_APPLICATIONS_DB_ID",

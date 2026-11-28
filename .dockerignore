@@ -1,0 +1,19 @@
+# Secrets and personal data never go into an image.
+.env
+credentials.json
+token.json
+mosaic.db
+INTERVIEW_NOTES.md
+Claude.md
+
+# Not needed at runtime.
+.git
+.github
+.venv
+node_modules
+frontend
+tests
+evals
+__pycache__
+.pytest_cache
+*.pyc

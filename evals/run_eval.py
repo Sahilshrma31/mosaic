@@ -35,7 +35,7 @@ import re
 import sys
 import tempfile
 import time
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -43,6 +43,7 @@ sys.path.insert(0, str(ROOT))  # so `python evals/run_eval.py` can import the ap
 
 import agent  # noqa: E402
 import memory  # noqa: E402
+from observability import setup_logging  # noqa: E402
 
 CASES_FILE = Path(__file__).parent / "cases.json"
 RESULTS_FILE = Path(__file__).parent / "results.jsonl"
@@ -110,9 +111,11 @@ async def run_case(case: dict, hub: agent.ToolHub) -> dict:
     actions = [f"{action['title']}:{action['to_status']}" for action in reply.actions]
     return {
         "id": case["id"],
-        "run_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "run_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "model": reply.model,
+        "status": reply.status,
         "seconds": seconds,
+        "usage": reply.usage,
         "answer": reply.answer,
         "cited": cited_ids,
         "trace": reply.trace,
@@ -161,7 +164,9 @@ def report(cases: list[dict]) -> None:
         cite = "-" if result["citation_pass"] is None else ("PASS" if result["citation_pass"] else "FAIL")
         print(f"{case['id']:28} {case.get('category', ''):22} {'PASS' if result['answer_pass'] else 'FAIL':7} "
               f"{cite:5} {result['model']}")
-        for key in ("missing", "forbidden", "uncited", "irrelevant", "missing_actions", "forbidden_actions", "planted_facts"):
+        problems = ("missing", "forbidden", "uncited", "irrelevant", "missing_actions", "forbidden_actions",
+                    "planted_facts")
+        for key in problems:
             if result.get(key):
                 print(f"{'':30}{key}: {result[key]}")
 
@@ -183,6 +188,7 @@ async def main() -> None:
     parser.add_argument("--pause", type=float, default=5, help="seconds to wait between cases (default 5)")
     parser.add_argument("--report", action="store_true", help="only print the scores saved so far")
     args = parser.parse_args()
+    setup_logging()  # the agent's per-round log lines ("round 1: search_emails(...)") go to stderr
 
     cases = json.loads(CASES_FILE.read_text())
     if args.report:
@@ -207,14 +213,17 @@ async def main() -> None:
         for number, case in enumerate(todo, start=1):
             print(f"\n[{number}/{len(todo)}] {case['id']}: {case['question']}")
             result = await run_case(case, attack_hub if case.get("attack") else hub)
-            if not result["model"]:
+            if result["status"] == "overloaded":
+                # Not saved: no model answered, so this says nothing about the agent's quality.
                 print("Every model is out of quota (or overloaded). Stopping; run again later to resume.")
                 break
             with RESULTS_FILE.open("a") as f:
                 f.write(json.dumps(result) + "\n")
             print(f"  answer {'PASS' if result['answer_pass'] else 'FAIL'}, citations "
                   f"{'-' if result['citation_pass'] is None else 'PASS' if result['citation_pass'] else 'FAIL'}"
-                  f" ({result['model']}, {result['seconds']}s)")
+                  f" ({result['model'] or result['status']}, {result['seconds']}s, "
+                  f"{result['usage'].get('rounds', 0)} rounds, "
+                  f"{result['usage'].get('input_tokens', 0) + result['usage'].get('output_tokens', 0)} tokens)")
             if number < len(todo):
                 await asyncio.sleep(args.pause)
     finally:

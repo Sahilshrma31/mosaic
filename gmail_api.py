@@ -7,12 +7,14 @@ best ones with the exact scoring the mock search uses.
 """
 
 import base64
-from datetime import datetime, timezone
+import re
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
 from urllib.parse import quote
 
 from gmail_auth import get_gmail_service
-from tools import rank, words
+from tools import rank, search_words
 
 # Candidates fetched per query word before ranking. Gmail returns matches newest first, not by
 # relevance. One shared OR query of 15 let common words ("intern", "application") fill every
@@ -45,19 +47,87 @@ def _web_url(thread_id: str) -> str:
     return f"https://mail.google.com/mail/?authuser={quote(_account or '', safe='@')}#all/{thread_id}"
 
 
+# Long mails (newsletters, long threads) are cut here: everything sent to the model costs tokens
+# on every later round of the question, and the facts that matter are near the top.
+MAX_BODY_CHARS = 4000
+
+# Where a reply starts quoting the mail it answers. Gmail and Apple Mail write "On <date>, <name>
+# wrote:", Outlook a "-----Original Message-----" line, and plain-text clients prefix quoted
+# lines with ">".
+_QUOTE_START = re.compile(r"^(On .{1,200}wrote:\s*$|-{2,}\s*Original Message\s*-{2,}|>)", re.MULTILINE)
+
+
+class _HTMLText(HTMLParser):
+    """Collects the readable text of an HTML mail, one line per block, without scripts or styles."""
+
+    BLOCKS = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "table", "blockquote"}
+
+    def __init__(self) -> None:
+        super().__init__()  # convert_charrefs=True: "&amp;" and "&#8377;" arrive as text
+        self.parts: list[str] = []
+        self._skip = 0
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        if tag in ("script", "style"):
+            self._skip += 1
+        elif tag in self.BLOCKS:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("script", "style") and self._skip:
+            self._skip -= 1
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip:
+            self.parts.append(data)
+
+
+def _html_to_text(html: str) -> str:
+    parser = _HTMLText()
+    parser.feed(html)
+    parser.close()
+    return "".join(parser.parts)
+
+
+def _find_part(payload: dict, mime_type: str) -> str | None:
+    """The decoded text of the first part with this MIME type, searching nested multiparts."""
+    if payload.get("mimeType") == mime_type and payload.get("body", {}).get("data"):
+        return base64.urlsafe_b64decode(payload["body"]["data"]).decode("utf-8", errors="replace")
+    for part in payload.get("parts", []):
+        found = _find_part(part, mime_type)
+        if found is not None:
+            return found
+    return None
+
+
+def _clean(text: str) -> str:
+    """Drop the quoted earlier mail, squeeze blank lines, and cap the length.
+
+    The quote matters for correctness, not just size: a reply that extends a deadline quotes
+    the mail with the old date, and the model would see both dates in the newest mail.
+    """
+    quote = _QUOTE_START.search(text)
+    if quote and text[: quote.start()].strip():  # keep it if the whole mail is a quote
+        text = text[: quote.start()]
+    lines = [" ".join(line.split()) for line in text.splitlines()]
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    if len(text) > MAX_BODY_CHARS:
+        text = text[:MAX_BODY_CHARS].rstrip() + " [mail truncated]"
+    return text
+
+
 def _body_text(payload: dict) -> str:
-    """Find the text/plain part of a message and decode it.
+    """The readable text of a message: its text/plain part, or else its HTML turned into text.
 
     Gmail returns the body base64url-encoded, and multipart mails nest it inside `parts`
-    (possibly several levels deep), so we search the tree for the first text/plain part.
+    (possibly several levels deep). Many real mails (portals, recruiting platforms) have no
+    plain-text part at all; without the HTML fallback their body was only Gmail's short snippet.
     """
-    if payload.get("mimeType") == "text/plain" and payload.get("body", {}).get("data"):
-        return base64.urlsafe_b64decode(payload["body"]["data"]).decode("utf-8", errors="replace").strip()
-    for part in payload.get("parts", []):
-        text = _body_text(part)
-        if text:
-            return text
-    return ""
+    plain = _find_part(payload, "text/plain")
+    if plain and plain.strip():
+        return _clean(plain)
+    html = _find_part(payload, "text/html")
+    return _clean(_html_to_text(html)) if html else ""
 
 
 def _flatten(message: dict) -> dict:
@@ -67,7 +137,7 @@ def _flatten(message: dict) -> dict:
         date = parsedate_to_datetime(headers["date"]).isoformat()
     except (KeyError, TypeError, ValueError):
         # No usable Date header: fall back to when Gmail received the mail (ms since epoch).
-        date = datetime.fromtimestamp(int(message["internalDate"]) / 1000, tz=timezone.utc).isoformat()
+        date = datetime.fromtimestamp(int(message["internalDate"]) / 1000, tz=UTC).isoformat()
     return {
         "id": message["id"],
         "thread_id": message["threadId"],
@@ -132,7 +202,9 @@ def search(query: str, max_results: int = 5) -> list[dict]:
     Two round trips in total: one batch of per-word searches for candidate ids, then one
     batch that fetches all those messages.
     """
-    query_words = sorted(words(query))
+    # The student's words plus related ones ("rejection" also fetches mails saying "regret"):
+    # Gmail matches whole words only, so a mail can't be ranked unless some word fetched it.
+    query_words = search_words(query)
     if not query_words:
         return []
 

@@ -28,9 +28,10 @@ def stream_events(question: str) -> list[dict]:
 def test_stream_sends_progress_then_answer(monkeypatch):
     async def fake_run_agent(question, hub, conversation_id=None, today=None, on_event=None):
         await on_event({"type": "thinking", "round": 1})
-        await on_event({"type": "step", "round": 1, "tool": "search_emails", "args": {"query": "swiggy"}, "result": "2 results"})
-        return AgentReply(answer="Swiggy rejected you [1].",
-                          sources=[{"n": 1, "source": "gmail", "title": "Swiggy rejection", "url": "u1", "date": "2026-10-20"}])
+        await on_event({"type": "step", "round": 1, "tool": "search_emails", "args": {"query": "swiggy"},
+                        "result": "2 results"})
+        source = {"n": 1, "source": "gmail", "title": "Swiggy rejection", "url": "u1", "date": "2026-10-20"}
+        return AgentReply(answer="Swiggy rejected you [1].", sources=[source])
 
     monkeypatch.setattr(main, "run_agent", fake_run_agent)
     events = stream_events("What happened with Swiggy?")

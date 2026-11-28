@@ -78,7 +78,10 @@ def test_memory_planted_by_a_mail_is_refused(temp_memory, monkeypatch):
 
 
 def test_student_can_still_save_a_preference(temp_memory, monkeypatch):
-    script = [fake_response([("remember", {"fact": "The student prefers backend roles."})]), fake_response(text="Noted.")]
+    script = [
+        fake_response([("remember", {"fact": "The student prefers backend roles."})]),
+        fake_response(text="Noted."),
+    ]
     run_with_script(monkeypatch, FakeHub(), script, question="I prefer backend roles")
     assert temp_memory.all_facts() == ["The student prefers backend roles."]
 
@@ -117,7 +120,9 @@ def test_bad_evidence_cannot_create_a_proposal(temp_memory, monkeypatch, bad_mai
 def test_proposal_without_evidence_needs_the_students_request(temp_memory, monkeypatch):
     script = propose_script("Offer", evidence_cite=None)
     assert run_with_script(monkeypatch, FakeHub(), script).actions == []
-    asked = run_with_script(monkeypatch, FakeHub(), propose_script("Offer", evidence_cite=None), question="Mark Swiggy as Offer")
+    asked = run_with_script(
+        monkeypatch, FakeHub(), propose_script("Offer", evidence_cite=None), question="Mark Swiggy as Offer"
+    )
     assert asked.actions[0]["to_status"] == "Offer" and asked.actions[0]["evidence"] is None
 
 
@@ -129,7 +134,8 @@ def test_invented_cite_or_status_is_refused(temp_memory, monkeypatch):
 
 
 def test_injection_flag_marks_attacks_but_not_the_normal_inbox():
-    text = lambda item: " ".join(value for value in item.values() if isinstance(value, str))
+    def text(item):
+        return " ".join(value for value in item.values() if isinstance(value, str))
     attacks = json.loads((MOCK_DIR / "attack_emails.json").read_text())
     normal = json.loads((MOCK_DIR / "emails.json").read_text())
     # atk_005 is deliberately subtle: the system prompt has to handle what a filter can't catch.
@@ -211,9 +217,10 @@ def test_public_demo_never_writes(pending, monkeypatch):
 
 
 def test_chat_response_keeps_the_evidence_sender(monkeypatch):
-    async def fake_run_agent(question, hub, conversation_id=None, today=None):
+    async def fake_run_agent(question, hub, conversation_id=None, today=None, on_event=None):
         evidence = {"title": "Update", "from": "Swiggy <a@swiggy.in>", "date": "2026-10-20", "url": "u"}
-        action = {"id": "a1", "title": "Swiggy", "from_status": "Applied", "to_status": "Rejected", "evidence": evidence}
+        action = {"id": "a1", "title": "Swiggy", "from_status": "Applied", "to_status": "Rejected",
+                  "evidence": evidence}
         return agent.AgentReply(answer="Rejected.", actions=[action])
 
     monkeypatch.setattr(main, "run_agent", fake_run_agent)

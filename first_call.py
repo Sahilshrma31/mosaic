@@ -7,11 +7,11 @@ from google.genai import types
 load_dotenv()  # Load GEMINI_API_KEY from the .env file into the environment variables
 
 client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-question = input("Sawaal pucho: ") 
+question = input("Sawaal pucho: ")
 
 response = client.models.generate_content(
     model="gemini-3.5-flash",
-    contents=question,  
+    contents=question,
     config=types.GenerateContentConfig(
         system_instruction="You are Mosaic, a helpful assistant for a college student. Keep answers short.",
     ),

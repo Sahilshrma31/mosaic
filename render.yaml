@@ -1,0 +1,23 @@
+# Render Blueprint: the public demo as infrastructure-as-code. In Render: New > Blueprint,
+# pick this repo, and paste the Gemini API key when asked (it's never stored in git).
+services:
+  - type: web
+    name: mosaic
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    # --proxy-headers: Render's proxy sets X-Forwarded-For, so the rate limit sees visitors' IPs.
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips='*'
+    # 503 until the MCP servers are up and the API key is set, so a broken deploy never gets traffic.
+    healthCheckPath: /readyz
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.14.3
+      - key: GEMINI_API_KEY
+        sync: false  # asked for in the dashboard; ideally a key from a separate Google project
+      - key: MOSAIC_DATA
+        value: mock
+      - key: MOSAIC_DEMO
+        value: "1"
+      - key: LOG_FORMAT
+        value: json

@@ -15,9 +15,34 @@ os.environ["MOSAIC_DATA"] = "mock"
 import memory  # noqa: E402  (imported after MOSAIC_DATA is set on purpose)
 
 
-@pytest.fixture
-def temp_memory(tmp_path, monkeypatch):
-    """Point memory.py at an empty SQLite file in a temporary folder, never the real mosaic.db."""
+@pytest.fixture(autouse=True)
+def isolated_memory(tmp_path, monkeypatch):
+    """Every test gets its own empty SQLite file, never the real mosaic.db.
+
+    Automatic, not opt-in: run_agent records metrics for every question, and the API writes
+    chat history, so any test that reaches them would otherwise write into the student's
+    real database (or fail on a missing table).
+    """
     monkeypatch.setattr(memory, "DB_FILE", tmp_path / "test.db")
     memory.init()
     return memory
+
+
+@pytest.fixture(autouse=True)
+def fresh_process_state():
+    """Empty the answer cache and the rate limiter before every test.
+
+    Both live in the server process for its whole life, so without this one test's cached
+    answer or used-up rate limit would leak into the next test and change its result.
+    """
+    import answer_cache
+    import main
+
+    answer_cache.cache.clear()
+    main.limiter.reset()
+
+
+@pytest.fixture
+def temp_memory(isolated_memory):
+    """The memory module, pointed at this test's temporary database (for tests that use it)."""
+    return isolated_memory

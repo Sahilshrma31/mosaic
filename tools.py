@@ -47,6 +47,65 @@ def words(text: str) -> set[str]:
     return set(re.findall(r"\w+", text.lower()))
 
 
+def term(word: str) -> str:
+    """Reduce a word to the form ranking compares, so word variants match each other.
+
+    Truncation stemming: drop a plural "s", then keep the first 6 letters. "rejected",
+    "rejection" and "rejects" all become "reject"; "registration" and "register" become
+    "regist"; "internship" matches "intern". Short words (os, cn, ml, 26) are untouched. It
+    occasionally merges unrelated words (e.g. "position" and "positive"), a cost that
+    rarely matters for keyword search over an inbox, and it treats query and mail alike.
+    """
+    if len(word) > 4 and word.endswith("s") and not word.endswith("ss"):
+        word = word[:-1]
+    return word[:6]
+
+
+def terms(text: str) -> set[str]:
+    return {term(word) for word in words(text)}
+
+
+# Words that ask about the same thing in a student's inbox. Mails rarely use the word a student
+# searches for: a rejection says "we regret" or "not moving forward", never "rejected". A query
+# term pulls in its related terms at EXPANSION_WEIGHT, so an exact match still ranks first.
+# Written for this domain (recruiting and coursework); see evals/retrieval_eval.py for the effect.
+RELATED_WORDS = {
+    "rejected": ["regret", "unfortunately", "proceeding", "forward"],
+    "shortlisted": ["regret", "unfortunately", "proceeding", "forward"],
+    "selected": ["offer", "delighted", "congratulations"],
+    "salary": ["stipend"],
+    "stipend": ["salary"],
+    "exam": ["quiz", "test"],
+    "quiz": ["exam", "test"],
+    "test": ["quiz", "exam", "assessment"],
+    "signup": ["register"],
+    "deadline": ["due", "last"],
+    "due": ["deadline", "last"],
+    "lld": ["design"],
+    "invite": ["invitation"],
+    "invitation": ["invite"],
+    "submit": ["submission"],
+    "submission": ["submit"],
+    "extension": ["extended"],
+    "extended": ["extension"],
+}
+RELATED_TERMS = {term(key): {term(word) for word in related} for key, related in RELATED_WORDS.items()}
+EXPANSION_WEIGHT = 0.5
+
+
+def search_words(query: str) -> list[str]:
+    """The words to search a mail server for: the query's own words, then their related words.
+
+    Used for live Gmail, whose search matches whole words only: a student asking about a
+    "rejection" also needs the candidates that say "regret". Query words come first, so a cap
+    on candidates cuts related words before the student's own.
+    """
+    own = sorted(words(query))
+    related = sorted({word for w in own for key, ws in RELATED_WORDS.items() if term(key) == term(w) for word in ws}
+                     - set(own))
+    return own + related
+
+
 def rank(query: str, mails: list[dict], max_results: int) -> list[dict]:
     """Rank mails against the query and return the best `max_results`.
 
@@ -66,6 +125,10 @@ def rank(query: str, mails: list[dict], max_results: int) -> list[dict]:
     disappears. A mention in the body doesn't count as covering a word: the Razorpay invite
     says "Google Meet" in its body, and that must not take the slot of the Google test mail.
 
+    Word variants match (see term()), and each query term also matches its related terms
+    at half weight (RELATED_WORDS), so "rejection" finds a mail that says "we regret". Only
+    the student's own terms get coverage slots: a related term never takes a guaranteed slot.
+
     Ties are broken newest first on purpose. When two mails disagree (a deadline of
     25 Oct in one mail, extended to 30 Oct in a later one), the latest information comes
     first, which helps the LLM pick the correct answer. Dates are compared as datetimes,
@@ -73,31 +136,33 @@ def rank(query: str, mails: list[dict], max_results: int) -> list[dict]:
 
     Shared by the mock and the live Gmail search, so both always rank the same way.
     """
-    query_words = words(query)
-    headlines = [words(f"{mail['from']} {mail['subject']}") for mail in mails]
-    mail_words = [headline | words(mail["body"]) for headline, mail in zip(headlines, mails)]
-    found_in = {word: sum(word in text for text in mail_words) for word in query_words}
-    weight = {word: math.log(1 + len(mails) / count) for word, count in found_in.items() if count}
+    query_terms = terms(query)
+    expanded = {t for q in query_terms for t in RELATED_TERMS.get(q, ())} - query_terms
+    headlines = [terms(f"{mail['from']} {mail['subject']}") for mail in mails]
+    mail_terms = [headline | terms(mail["body"]) for headline, mail in zip(headlines, mails, strict=True)]
+    found_in = {t: sum(t in text for text in mail_terms) for t in query_terms | expanded}
+    weight = {t: math.log(1 + len(mails) / count) * (EXPANSION_WEIGHT if t in expanded else 1)
+              for t, count in found_in.items() if count}
 
-    scored = []  # (score, date, index into mails, matched words)
-    for i, text in enumerate(mail_words):
-        matched = query_words & text
+    scored = []  # (score, date, index into mails, matched terms)
+    for i, text in enumerate(mail_terms):
+        matched = (query_terms | expanded) & text
         if matched:
-            score = sum(weight[word] for word in matched)
+            score = sum(weight[t] for t in matched)
             scored.append((score, datetime.fromisoformat(mails[i]["date"]), i, matched))
     scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
 
-    def headline_has(p: int, word: str) -> bool:
-        return word in headlines[scored[p][2]]
+    def headline_has(p: int, t: str) -> bool:
+        return t in headlines[scored[p][2]]
 
     picked: list[int] = []  # positions in `scored`
-    for word in sorted(weight, key=weight.get, reverse=True):
+    for t in sorted(query_terms & weight.keys(), key=lambda t: weight[t], reverse=True):
         if len(picked) == max_results:
             break
-        if any(headline_has(p, word) for p in picked):
-            continue  # an already picked mail covers this word
-        candidates = [p for p in range(len(scored)) if headline_has(p, word)]
-        if candidates:  # the word only appears in mail bodies: let the score decide
+        if any(headline_has(p, t) for p in picked):
+            continue  # an already picked mail covers this term
+        candidates = [p for p in range(len(scored)) if headline_has(p, t)]
+        if candidates:  # the term only appears in mail bodies: let the score decide
             picked.append(candidates[0])
     for p in range(len(scored)):
         if len(picked) == max_results:
