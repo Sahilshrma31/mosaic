@@ -97,3 +97,13 @@ def test_writes_go_through_one_long_lived_writer_connection(temp_memory):
 def test_the_database_uses_write_ahead_logging(temp_memory):
     with temp_memory._connect() as db:
         assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+
+def test_long_earlier_answers_are_shortened_when_replayed(temp_memory):
+    import agent
+
+    temp_memory.add_turn("chat-1", "List everything", "x" * 5000 + " [3]")
+    question, answer = agent._history_contents("chat-1")
+    replayed = answer.parts[0].text
+    assert len(replayed) <= agent.HISTORY_MESSAGE_CHARS + len(" [shortened]")
+    assert replayed.endswith("[shortened]") and question.parts[0].text == "List everything"

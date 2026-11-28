@@ -72,6 +72,9 @@ DEMO_MODE = os.getenv("MOSAIC_DEMO") == "1"
 # tools would loop forever (and burn through the free-tier rate limit).
 MAX_STEPS = 6
 
+# Longest earlier message replayed as chat history (see _history_contents).
+HISTORY_MESSAGE_CHARS = 2000
+
 # Deadlines. Each Gemini request already has its own 60s timeout, but one question can make up
 # to MAX_STEPS requests on each of four models, which in the worst case adds up to many minutes
 # of a spinner. The question deadline caps the whole answer; the tool deadline stops one hung
@@ -587,17 +590,19 @@ def _history_contents(conversation_id: str | None) -> list[types.Content]:
     Only the questions and final answers are replayed, not the tool calls and results behind
     them: those are large, and the model can search again if it needs the details. Citation
     markers are stripped, because their numbers belonged to that turn's evidence list and
-    would clash with the new one.
+    would clash with the new one. Each message is capped at HISTORY_MESSAGE_CHARS: history is
+    resent on every round, so one long earlier answer would otherwise inflate every later call.
     """
     if not conversation_id:
         return []
-    return [
-        types.Content(
-            role="user" if role == "user" else "model",
-            parts=[types.Part.from_text(text=re.sub(r" +([.,;])", r"\1", CITATION.sub("", text)))],
-        )
-        for role, text in memory.recent_history(conversation_id)
-    ]
+    contents = []
+    for role, text in memory.recent_history(conversation_id):
+        text = re.sub(r" +([.,;])", r"\1", CITATION.sub("", text))
+        if len(text) > HISTORY_MESSAGE_CHARS:
+            text = text[:HISTORY_MESSAGE_CHARS].rstrip() + " [shortened]"
+        contents.append(types.Content(role="user" if role == "user" else "model",
+                                      parts=[types.Part.from_text(text=text)]))
+    return contents
 
 
 # Receives progress events while a question is being answered, so the page can show live steps
