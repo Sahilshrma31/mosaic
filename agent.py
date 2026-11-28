@@ -12,15 +12,17 @@ import re
 import sys
 import time
 from collections.abc import Awaitable, Callable
-from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
+import anyio
 from dotenv import load_dotenv
 from google import genai
 from google.genai import errors, types
 from mcp import Client, StdioServerParameters
+from mcp.shared.exceptions import MCPError
+from mcp_types import CONNECTION_CLOSED
 
 import memory
 from observability import setup_logging
@@ -143,6 +145,62 @@ Rules:
   no tables."""
 
 
+class _ConnectionLost(Exception):
+    """The MCP server behind a tool is gone (its process exited or the pipe broke)."""
+
+
+def _is_connection_lost(exc: BaseException) -> bool:
+    if isinstance(exc, MCPError):
+        return exc.code == CONNECTION_CLOSED
+    return isinstance(exc, (anyio.ClosedResourceError, anyio.BrokenResourceError, BrokenPipeError,
+                            ConnectionResetError))
+
+
+class _ServerConnection:
+    """One MCP server process and its client session, owned by a single background task.
+
+    The MCP client runs anyio task groups, and anyio requires a task group to be closed by the
+    same task that opened it. A server restarted from inside some request, then shut down later
+    by the app's lifespan, would break that rule. So each connection has an owner task: it
+    opens the client, hands it out, waits until asked to stop, and closes the client itself.
+    Requests from any task can use the client in the meantime.
+    """
+
+    def __init__(self, script: str, env: dict[str, str] | None) -> None:
+        self.script = script
+        self._params = StdioServerParameters(command=sys.executable, args=[str(BASE_DIR / script)], env=env)
+        self.client: Client | None = None
+        self._opened = asyncio.Event()
+        self._stop = asyncio.Event()
+        self._task: asyncio.Task | None = None
+        self._error: BaseException | None = None
+
+    async def open(self) -> Client:
+        """Start the server process and return its client once the MCP handshake is done."""
+        self._task = asyncio.create_task(self._own(), name=f"mcp:{self.script}")
+        await self._opened.wait()
+        if self.client is None:
+            raise RuntimeError(f"Could not start {self.script}: {self._error!r}")
+        return self.client
+
+    async def _own(self) -> None:
+        try:
+            async with Client(self._params) as client:
+                self.client = client
+                self._opened.set()
+                await self._stop.wait()
+        except Exception as exc:  # it failed to start, or its session broke when the process died
+            self._error = exc
+        finally:
+            self._opened.set()  # never leave open() waiting
+
+    async def close(self) -> None:
+        """Ask the owner task to close the client (and with it the process), and wait for it."""
+        self._stop.set()
+        if self._task:
+            await asyncio.gather(self._task, return_exceptions=True)
+
+
 class ToolHub:
     """Keeps one open MCP connection per server and routes each tool call to the right one.
 
@@ -151,10 +209,15 @@ class ToolHub:
     Gemini describe a tool with the same three things (name, description, JSON Schema for
     the arguments), so the conversion is a direct copy.
 
-    The connections stay open until stop(). Normally `async with Client(...)` closes the
-    connection at the end of its block; the AsyncExitStack keeps all of them open together
-    and closes them all at once, so a question never pays the cost of starting processes.
+    The connections stay open until stop(), so a question never pays the cost of starting
+    processes. If a server process dies (a crash, the OS killing it), the next call to one of
+    its tools finds the connection closed, restarts that one server and retries the call once;
+    the other servers keep working throughout. Without this, every later call to the dead
+    server's tools failed until the whole app was restarted.
     """
+
+    # A server that keeps crashing is restarted at most once per this many seconds.
+    RESTART_COOLDOWN_S = 10.0
 
     def __init__(self, data_mode: str | None = None, attack_mails: bool = False) -> None:
         """`data_mode` ("mock" or "live") overrides MOSAIC_DATA from .env for the servers.
@@ -164,23 +227,28 @@ class ToolHub:
         and load_dotenv never overrides a variable that is already set. `attack_mails` adds the
         malicious mails used by the prompt-injection evals to the mock inbox.
         """
-        self._stack = AsyncExitStack()
-        self._route: dict[str, Client] = {}  # tool name -> the server connection that owns it
         env = {"MOSAIC_DATA": data_mode} if data_mode else {}
         if attack_mails:
             env["MOSAIC_ATTACK_MAILS"] = "1"
         self._env = env or None
+        self._servers: dict[str, _ServerConnection] = {}  # script -> its live connection
+        self._route: dict[str, str] = {}  # tool name -> the script of the server that owns it
         self._needs_approval: set[str] = set()  # tools the LLM must never see or call
+        self._restart_locks: dict[str, asyncio.Lock] = {}
+        self._last_restart: dict[str, float] = {}
+        self.restarts = 0  # how many times a dead server was brought back
         self.declarations: list[types.FunctionDeclaration] = []
 
     async def start(self) -> None:
         for script in SERVERS:
-            server = StdioServerParameters(command=sys.executable, args=[str(BASE_DIR / script)], env=self._env)
-            connection = await self._stack.enter_async_context(Client(server))
-            for tool in (await connection.list_tools()).tools:
+            connection = _ServerConnection(script, self._env)
+            client = await connection.open()
+            self._servers[script] = connection
+            self._restart_locks[script] = asyncio.Lock()
+            for tool in (await client.list_tools()).tools:
                 if tool.name in self._route:
                     raise RuntimeError(f"Tool '{tool.name}' is offered by more than one MCP server")
-                self._route[tool.name] = connection
+                self._route[tool.name] = script
                 # Fail closed: only tools explicitly marked read-only are shown to the LLM, so
                 # a new write tool stays out of its reach even if someone forgets to mark it.
                 if not (tool.annotations and tool.annotations.read_only_hint):
@@ -204,34 +272,84 @@ class ToolHub:
         """Run one tool on its MCP server and wrap the outcome in a dict for the LLM to read.
 
         Never raises. An unknown tool, an error raised inside the tool (the server reports it
-        with is_error) or a broken connection all come back as {"error": "..."}, so the LLM
+        with is_error) or a server that's down all come back as {"error": "..."}, so the LLM
         sees what went wrong and can retry instead of the whole request crashing. Write tools
         are refused, even if a manipulated model asks for one it was never shown.
         """
-        connection = self._route.get(name)
-        if connection is None or name in self._needs_approval:
+        script = self._route.get(name)
+        if script is None or name in self._needs_approval:
             readable = [tool for tool in self._route if tool not in self._needs_approval]
             return {"error": f"Unknown tool '{name}'. Available tools: {readable}"}
-        return await self._run(connection, name, args)
+        return await self._call(script, name, args)
 
     async def run_approved(self, name: str, args: dict) -> dict:
         """Run a write tool. Only decide_action calls this, after the student clicked "Yes"."""
-        return await self._run(self._route[name], name, args)
+        return await self._call(self._route[name], name, args)
 
-    async def _run(self, connection: Client, name: str, args: dict) -> dict:
+    async def _call(self, script: str, name: str, args: dict) -> dict:
+        """Run a tool; if its server's connection is gone, restart that server and retry once."""
+        connection = self._servers[script]
         try:
-            result = await asyncio.wait_for(connection.call_tool(name, args), TOOL_TIMEOUT_S)
+            return await self._run(connection, name, args)
+        except _ConnectionLost:
+            pass
+        down = {"error": f"The {name} tool is unavailable right now: its server stopped. Try again shortly."}
+        if not await self._restart(script, connection):
+            return down
+        try:
+            return await self._run(self._servers[script], name, args)
+        except _ConnectionLost:
+            return down
+
+    async def _restart(self, script: str, broken: _ServerConnection) -> bool:
+        """Replace a server whose connection broke. Returns False if it can't be brought back.
+
+        Parallel tool calls can hit the same dead server at once. The lock makes them restart
+        it once: whoever comes second finds a new connection already in place and just retries.
+        """
+        async with self._restart_locks[script]:
+            if self._servers[script] is not broken:
+                return True  # another call already restarted it
+            now = time.monotonic()
+            if now - self._last_restart.get(script, -self.RESTART_COOLDOWN_S) < self.RESTART_COOLDOWN_S:
+                log.error("mcp server %s is down again within %ss of a restart; not restarting yet",
+                          script, self.RESTART_COOLDOWN_S)
+                return False
+            self._last_restart[script] = now
+            log.warning("mcp server %s lost its connection; restarting it", script)
+            await broken.close()
+            replacement = _ServerConnection(script, self._env)
+            try:
+                await replacement.open()
+            except Exception:
+                log.exception("mcp server %s could not be restarted", script)
+                await replacement.close()
+                return False
+            self._servers[script] = replacement
+            self.restarts += 1
+            return True
+
+    async def _run(self, connection: _ServerConnection, name: str, args: dict) -> dict:
+        """One tool call with a timeout. Raises _ConnectionLost if the server is gone."""
+        if connection.client is None:
+            raise _ConnectionLost
+        try:
+            result = await asyncio.wait_for(connection.client.call_tool(name, args), TOOL_TIMEOUT_S)
         except TimeoutError:
             log.warning("tool %s timed out after %ss", name, TOOL_TIMEOUT_S)
             return {"error": f"{name} timed out after {TOOL_TIMEOUT_S:.0f}s. Try again or answer with what you have."}
         except Exception as exc:
+            if _is_connection_lost(exc):
+                raise _ConnectionLost from exc
             return {"error": f"{type(exc).__name__}: {exc}"}
         if result.is_error:
             return {"error": " ".join(getattr(block, "text", "") for block in result.content)}
         return {"result": (result.structured_content or {}).get("result", [])}
 
     async def stop(self) -> None:
-        await self._stack.aclose()
+        # Closed in reverse order of opening, like an exit stack.
+        for connection in reversed(list(self._servers.values())):
+            await connection.close()
 
 
 # A tool the agent handles itself instead of sending to an MCP server. It runs nothing: it only

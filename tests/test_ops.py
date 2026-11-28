@@ -183,7 +183,8 @@ def test_a_hung_tool_call_times_out_into_an_error_the_model_can_read(monkeypatch
 
     monkeypatch.setattr(agent, "TOOL_TIMEOUT_S", 0.05)
     hub = ToolHub()
-    hub._route = {"search_emails": HungServer()}
+    hub._route = {"search_emails": "gmail_server.py"}
+    hub._servers = {"gmail_server.py": SimpleNamespace(client=HungServer())}
     result = asyncio.run(hub.call("search_emails", {"query": "swiggy"}))
     assert "timed out" in result["error"]
 
@@ -204,3 +205,35 @@ def test_a_stopped_question_is_recorded_as_cancelled_not_as_an_error(monkeypatch
     stats = memory.run_stats()
     assert stats["by_status"] == {"cancelled": 1}
     assert stats["error_rate"] == 0.0
+
+
+def test_a_server_that_cannot_restart_gives_a_readable_error(monkeypatch):
+    """If the dead server can't be started again, the model gets an error message, not a crash,
+    and a second failure within the cooldown doesn't relaunch it in a tight loop."""
+    from mcp.shared.exceptions import MCPError
+    from mcp_types import CONNECTION_CLOSED
+
+    class DeadClient:
+        async def call_tool(self, name, args):
+            raise MCPError(code=CONNECTION_CLOSED, message="Connection closed")
+
+    class BrokenServer:
+        def __init__(self, script, env):
+            self.client = DeadClient()
+
+        async def open(self):
+            raise RuntimeError("the server crashes on start")
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(agent, "_ServerConnection", BrokenServer)
+    hub = ToolHub()
+    hub._route = {"search_emails": "gmail_server.py"}
+    hub._servers = {"gmail_server.py": BrokenServer("gmail_server.py", None)}
+    hub._restart_locks = {"gmail_server.py": asyncio.Lock()}
+
+    first = asyncio.run(hub.call("search_emails", {"query": "swiggy"}))
+    second = asyncio.run(hub.call("search_emails", {"query": "swiggy"}))
+    assert "unavailable right now" in first["error"] and "unavailable right now" in second["error"]
+    assert hub.restarts == 0
