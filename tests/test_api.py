@@ -25,7 +25,7 @@ def test_chat_rejects_too_long_conversation_id():
 
 
 def test_chat_returns_answer_sources_and_trace(monkeypatch):
-    async def fake_run_agent(question, hub, conversation_id=None, today=None):
+    async def fake_run_agent(question, hub, conversation_id=None, today=None, on_event=None):
         return AgentReply(
             answer="Swiggy rejected you [1].",
             sources=[{"n": 1, "source": "gmail", "title": "Swiggy rejection", "url": "u1", "date": "2026-10-20"}],
@@ -46,7 +46,15 @@ def test_chat_returns_answer_sources_and_trace(monkeypatch):
 def test_memories_lists_saved_facts(temp_memory):
     temp_memory.remember("Prefers backend roles")
     response = client.get("/memories")
-    assert response.json() == ["Prefers backend roles"]
+    assert response.json() == [{"id": 1, "fact": "Prefers backend roles"}]
+
+
+def test_forgetting_a_memory_removes_it(temp_memory):
+    temp_memory.remember("Prefers backend roles")
+    temp_memory.remember("Google is the dream company")
+    assert client.delete("/memories/1").status_code == 204
+    assert [item["fact"] for item in client.get("/memories").json()] == ["Google is the dream company"]
+    assert client.delete("/memories/1").status_code == 404  # already gone
 
 
 def test_chat_page_is_served():
@@ -59,7 +67,7 @@ def capture_today(monkeypatch) -> list:
     """Replace the agent with a fake that records the `today` it was given."""
     seen = []
 
-    async def fake_run_agent(question, hub, conversation_id=None, today=None):
+    async def fake_run_agent(question, hub, conversation_id=None, today=None, on_event=None):
         seen.append(today)
         return AgentReply(answer="ok")
 

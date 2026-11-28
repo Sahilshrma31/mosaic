@@ -5,9 +5,12 @@ servers listed in SERVERS and sends every tool call to the server that owns that
 """
 
 import asyncio
+import importlib
+import logging
 import os
 import re
 import sys
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
@@ -20,8 +23,11 @@ from google.genai import errors, types
 from mcp import Client, StdioServerParameters
 
 import memory
+from observability import setup_logging
 
 load_dotenv()
+
+log = logging.getLogger("mosaic.agent")
 
 BASE_DIR = Path(__file__).parent
 
@@ -48,6 +54,30 @@ DEMO_MODE = os.getenv("MOSAIC_DEMO") == "1"
 # Upper bound on LLM round trips per question. Without it, a model that keeps asking for
 # tools would loop forever (and burn through the free-tier rate limit).
 MAX_STEPS = 6
+
+# Deadlines. Each Gemini request already has its own 60s timeout, but one question can make up
+# to MAX_STEPS requests on each of four models, which in the worst case adds up to many minutes
+# of a spinner. The question deadline caps the whole answer; the tool deadline stops one hung
+# Gmail or Notion call from eating it, and the model gets the timeout as an error it can work with.
+QUESTION_TIMEOUT_S = float(os.getenv("MOSAIC_QUESTION_TIMEOUT", "150"))
+TOOL_TIMEOUT_S = float(os.getenv("MOSAIC_TOOL_TIMEOUT", "30"))
+
+
+def _network_errors() -> tuple[type[BaseException], ...]:
+    """Timeout and connection errors of the HTTP libraries google-genai may use (httpx or its
+    fork httpx2). The SDK raises these, not an errors.ServerError, when Google doesn't answer
+    in time, and like a 503 they say nothing about the request, so the next model may work."""
+    found: list[type[BaseException]] = []
+    for name in ("httpx", "httpx2"):
+        try:
+            module = importlib.import_module(name)
+        except ImportError:
+            continue
+        found += [getattr(module, cls) for cls in ("TimeoutException", "ConnectError") if hasattr(module, cls)]
+    return tuple(found)
+
+
+NETWORK_ERRORS = _network_errors()
 
 # {today} and {facts} are filled in per request by _system_prompt(), so a server that runs for
 # days still knows the right date, and newly remembered facts apply to the very next question.
@@ -148,7 +178,12 @@ class ToolHub:
                         parameters_json_schema=tool.input_schema,
                     )
                 )
-        print(f"[mcp] connected to {len(SERVERS)} servers, tools: {list(self._route)}")
+        log.info("mcp connected to %d servers, tools: %s", len(SERVERS), list(self._route))
+
+    @property
+    def ready(self) -> bool:
+        """True once start() has connected to the servers and found their tools."""
+        return bool(self._route)
 
     async def call(self, name: str, args: dict) -> dict:
         """Run one tool on its MCP server and wrap the outcome in a dict for the LLM to read.
@@ -170,7 +205,10 @@ class ToolHub:
 
     async def _run(self, connection: Client, name: str, args: dict) -> dict:
         try:
-            result = await connection.call_tool(name, args)
+            result = await asyncio.wait_for(connection.call_tool(name, args), TOOL_TIMEOUT_S)
+        except TimeoutError:
+            log.warning("tool %s timed out after %ss", name, TOOL_TIMEOUT_S)
+            return {"error": f"{name} timed out after {TOOL_TIMEOUT_S:.0f}s. Try again or answer with what you have."}
         except Exception as exc:
             return {"error": f"{type(exc).__name__}: {exc}"}
         if result.is_error:
@@ -356,6 +394,17 @@ class AgentReply:
     trace: list[dict] = field(default_factory=list)  # [{round, call, result}] per tool call
     model: str = ""  # which model in MODELS produced the answer ("" if none did)
     actions: list[dict] = field(default_factory=list)  # tracker updates waiting for approval
+    # ok | incomplete (step limit hit) | overloaded (every model failed) | timeout (question deadline)
+    status: str = "ok"
+    # Cost of the answer: model rounds, tool calls and Gemini tokens (thinking tokens count as output).
+    usage: dict = field(default_factory=dict)
+    elapsed_ms: int = 0  # wall-clock time for the whole question, fallbacks included
+    cached: bool = False  # served from the answer cache (no LLM call), see answer_cache.py
+
+
+OVERLOADED_MESSAGE = "Mosaic's AI models are overloaded or out of free quota right now. Please try again later."
+TIMEOUT_MESSAGE = "Sorry, this question took too long to answer. Please try again, or ask something more specific."
+STEP_LIMIT_MESSAGE = "Sorry, I couldn't finish answering within the step limit. Try a more specific question."
 
 
 def _system_prompt(today: date | None = None) -> str:
@@ -434,6 +483,47 @@ async def run_agent(
     today: date | None = None,
     on_event: EventCallback | None = None,
 ) -> AgentReply:
+    """Answer one question within QUESTION_TIMEOUT_S, and record what it cost (see _answer).
+
+    This wrapper is the one place that measures every question: wall-clock time, status,
+    model, rounds, tool calls and tokens go to the log and to the `runs` table that /stats
+    reads. Recording is best effort: a metrics failure is logged, never shown to the student.
+    """
+    started = time.perf_counter()
+    reply: AgentReply | None = None
+    try:
+        async with asyncio.timeout(QUESTION_TIMEOUT_S):
+            reply = await _answer(question, hub, conversation_id, today, on_event)
+    except TimeoutError:
+        log.warning("question timed out after %ss", QUESTION_TIMEOUT_S)
+        reply = AgentReply(TIMEOUT_MESSAGE, status="timeout")
+    finally:
+        elapsed_ms = round((time.perf_counter() - started) * 1000)
+        _record(reply, elapsed_ms)
+    reply.elapsed_ms = elapsed_ms
+    return reply
+
+
+def _record(reply: AgentReply | None, elapsed_ms: int) -> None:
+    """Log one finished question and store its metrics. `reply` is None when it raised."""
+    status = reply.status if reply else "error"
+    usage = reply.usage if reply else {}
+    fields = {"status": status, "model": reply.model if reply else "", "latency_ms": elapsed_ms, **usage}
+    log.log(logging.ERROR if status == "error" else logging.INFO, "question finished: %s in %dms", status, elapsed_ms,
+            extra={"fields": fields})
+    try:
+        memory.record_run(status=status, model=fields["model"], latency_ms=elapsed_ms, **usage)
+    except Exception:
+        log.exception("could not record run metrics")
+
+
+async def _answer(
+    question: str,
+    hub: ToolHub,
+    conversation_id: str | None,
+    today: date | None,
+    on_event: EventCallback | None,
+) -> AgentReply:
     """Answer one question with memory, moving down MODELS when a model fails transiently.
 
     Memory: the conversation's recent turns are loaded before the loop, and the question
@@ -456,11 +546,13 @@ async def run_agent(
         try:
             reply = await _run_loop(question, model, hub, history, today, on_event, conversation_id)
         except errors.ServerError as exc:
-            print(f"[{model}] server error {exc.code}, trying the next model...")
+            log.warning("model %s server error %s, trying the next model", model, exc.code)
+        except NETWORK_ERRORS as exc:
+            log.warning("model %s unreachable (%s), trying the next model", model, type(exc).__name__)
         except errors.ClientError as exc:
             if exc.code != 429:
                 raise
-            print(f"[{model}] free-tier quota used up (429), trying the next model...")
+            log.warning("model %s out of free-tier quota (429), trying the next model", model)
         else:
             if conversation_id:
                 memory.add_message(conversation_id, "user", question)
@@ -468,7 +560,7 @@ async def run_agent(
             return reply
         if i + 1 < len(MODELS):
             await _emit(on_event, {"type": "retry"})
-    return AgentReply("Mosaic's AI models are overloaded or out of free quota right now. Please try again later.")
+    return AgentReply(OVERLOADED_MESSAGE, status="overloaded")
 
 
 async def _run_loop(
@@ -512,15 +604,18 @@ async def _run_loop(
         [part.text or "" for turn in history if turn.role == "user" for part in turn.parts or []] + [question]
     )
 
+    usage = {"rounds": 0, "tool_calls": 0, "input_tokens": 0, "output_tokens": 0}
+
     for step in range(1, MAX_STEPS + 1):
         step_config = final_step_config if step == MAX_STEPS else config
         await _emit(on_event, {"type": "thinking", "round": step})
         response = await client.aio.models.generate_content(model=model, contents=contents, config=step_config)
+        _add_usage(usage, response)
 
         if not response.function_calls:
-            print(f"[step {step}] final answer from {model}, no tool calls")
+            log.info("round %d: final answer from %s", step, model)
             answer, sources = evidence.finalize(response.text or "")
-            return AgentReply(answer, sources, plan, trace, model, actions)
+            return AgentReply(answer, sources, plan, trace, model, actions, usage=usage)
 
         # Keep the model's own turn (its function calls) in the history, unchanged.
         contents.append(response.candidates[0].content)
@@ -541,7 +636,8 @@ async def _run_loop(
             else:
                 result = evidence.tag(await hub.call(call.name, args))
             summary = _summary(result)
-            print(f"[step {step}] {call.name}({args}) -> {summary}")
+            usage["tool_calls"] += 1
+            log.info("round %d: %s(%s) -> %s", step, call.name, _format_args(args), summary)
             trace.append({"round": step, "call": f"{call.name}({_format_args(args)})", "result": summary})
             await _emit(on_event, {"type": "step", "round": step, "tool": call.name, "args": args, "result": summary})
             result_parts.append(
@@ -549,8 +645,24 @@ async def _run_loop(
             )
         contents.append(types.Content(role="user", parts=result_parts))
 
-    return AgentReply("Sorry, I couldn't finish answering within the step limit. Try a more specific question.",
-                      plan=plan, trace=trace, model=model, actions=actions)
+    return AgentReply(STEP_LIMIT_MESSAGE, plan=plan, trace=trace, model=model, actions=actions,
+                      status="incomplete", usage=usage)
+
+
+def _add_usage(usage: dict, response: types.GenerateContentResponse) -> None:
+    """Add one Gemini response's token counts to the question's running totals.
+
+    Thinking tokens are billed as output, so they count as output here. Fields can be missing
+    (or the whole metadata None, e.g. from a fake in tests), so every value defaults to 0.
+    """
+    usage["rounds"] += 1
+    meta = getattr(response, "usage_metadata", None)
+    if meta is None:
+        return
+    usage["input_tokens"] += getattr(meta, "prompt_token_count", None) or 0
+    usage["output_tokens"] += (getattr(meta, "candidates_token_count", None) or 0) + (
+        getattr(meta, "thoughts_token_count", None) or 0
+    )
 
 
 def _remember(fact: str, student_text: str) -> dict:
@@ -645,7 +757,7 @@ async def decide_action(action_id: str, conversation_id: str, approve: bool, hub
             "update_application_status", {"row_id": action["row_id"], "status": action["to_status"]}
         )
         if "error" in outcome:
-            print(f"[action] update failed: {outcome['error']}")
+            log.error("tracker update failed: %s", outcome["error"])
             memory.finish_action(action_id, "failed")
             return {"state": "failed", "message": "Notion refused the update, so nothing was changed."}
         saved = bool(outcome["result"] and outcome["result"][0].get("saved"))
@@ -672,6 +784,8 @@ def _summary(result: dict) -> str:
 
 async def _main() -> None:
     """Ask one question from the terminal: start the MCP servers, answer, shut them down."""
+    setup_logging()
+    memory.init()
     question = input("Ask Mosaic: ")
     hub = ToolHub()
     await hub.start()

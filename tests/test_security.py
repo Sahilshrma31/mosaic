@@ -211,7 +211,7 @@ def test_public_demo_never_writes(pending, monkeypatch):
 
 
 def test_chat_response_keeps_the_evidence_sender(monkeypatch):
-    async def fake_run_agent(question, hub, conversation_id=None, today=None):
+    async def fake_run_agent(question, hub, conversation_id=None, today=None, on_event=None):
         evidence = {"title": "Update", "from": "Swiggy <a@swiggy.in>", "date": "2026-10-20", "url": "u"}
         action = {"id": "a1", "title": "Swiggy", "from_status": "Applied", "to_status": "Rejected", "evidence": evidence}
         return agent.AgentReply(answer="Rejected.", actions=[action])
