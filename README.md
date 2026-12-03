@@ -59,6 +59,7 @@ For each question, the agent:
 | **The code owns citations** | The model only sees numbered evidence and repeats the numbers. Numbers that match no evidence are dropped, and URLs always come from the code, so the model can't invent a source link. |
 | **Ranking with IDF weights and per-word coverage** | Gmail ANDs keywords, so multi-word queries returned nothing. Mosaic fetches candidates per word and re-ranks them, so a rare word like "swiggy" outweighs a common one like "intern", and each company in a combined query keeps a slot. Light stemming and a domain synonym list let "rejection" find a mail that says "we regret"; a retrieval eval measures each change. |
 | **Planning as a local tool** | `plan` records sub-questions without an extra LLM call, which matters on a free-tier quota. |
+| **Versioned schema migrations** | `PRAGMA user_version` records which migrations a database has run, so an existing file is upgraded in place, once. Each runs in an explicit transaction: Python's `sqlite3` commits DDL immediately otherwise, and a failed migration would leave half its changes. |
 | **Two memory layers** | Short-term memory replays the last 6 questions and answers, without tool results, to save context. Long-term facts are saved by the model through a `remember` tool. |
 | **Mock and live backends with the same data shapes** | One environment variable switches between them. Evals need fixed data with known answers, and live mode needs real data. |
 
@@ -220,6 +221,8 @@ Behind a proxy, run uvicorn with `--proxy-headers` (both setups do), so the rate
 | `POST /chat` | The same answer as one JSON response (used by the evals) |
 | `POST /actions/{id}` | Approve or decline a proposed tracker update |
 | `GET /memories`, `DELETE /memories/{id}` | List or forget long-term facts (hidden in the demo) |
+| `GET /conversations/{id}` | Reopen one chat with its sources (the page does this after a reload) |
+| `GET /conversations` | Recent chats for the side panel (hidden in the demo) |
 | `GET /stats?hours=24` | Latency percentiles, outcomes, tokens and cache hits |
 | `GET /healthz`, `GET /readyz` | Liveness and readiness |
 | `GET /config` | Data mode and the pinned date, for the chat page |
