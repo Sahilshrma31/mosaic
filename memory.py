@@ -15,6 +15,7 @@ cheap, and it keeps the functions safe to call from any request.
 
 import asyncio
 import functools
+import json
 import math
 import sqlite3
 import threading
@@ -112,8 +113,79 @@ def ping() -> None:
         db.execute("SELECT 1 FROM messages LIMIT 1").fetchall()
 
 
+def _baseline(db: sqlite3.Connection) -> None:
+    """Migration 1: the schema as it was before versioning. Every statement is IF NOT EXISTS, so
+    it also runs cleanly on a database created before migrations existed (user_version 0)."""
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY,
+            conversation_id TEXT NOT NULL,
+            role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+            content TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )"""
+    )
+    db.execute("CREATE INDEX IF NOT EXISTS messages_by_conversation ON messages (conversation_id, id)")
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS memories (
+            id INTEGER PRIMARY KEY,
+            fact TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL
+        )"""
+    )
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS pending_actions (
+            id TEXT PRIMARY KEY,
+            conversation_id TEXT NOT NULL,
+            row_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            from_status TEXT NOT NULL,
+            to_status TEXT NOT NULL,
+            state TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )"""
+    )
+    # No question text and no conversation id: the metrics say how the system behaves,
+    # not what anyone asked, so /stats can be shown without exposing anybody's data.
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS runs (
+            id INTEGER PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            status TEXT NOT NULL,
+            model TEXT NOT NULL,
+            latency_ms INTEGER NOT NULL,
+            rounds INTEGER NOT NULL,
+            tool_calls INTEGER NOT NULL,
+            input_tokens INTEGER NOT NULL,
+            output_tokens INTEGER NOT NULL,
+            cached INTEGER NOT NULL
+        )"""
+    )
+    db.execute("CREATE INDEX IF NOT EXISTS runs_by_time ON runs (created_at)")
+
+
+def _message_sources(db: sqlite3.Connection) -> None:
+    """Migration 2: store an answer's sources with it, so a reopened chat shows its citations.
+    NULL for messages saved before, which then show as plain text."""
+    db.execute("ALTER TABLE messages ADD COLUMN sources TEXT")
+
+
+# Schema changes, in order. A database records how many it has applied in `PRAGMA user_version`,
+# so each runs exactly once, on old databases and new ones alike. A change to the schema is a
+# new function added at the end of this list, never an edit to one that has already shipped.
+MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [_baseline, _message_sources]
+
+
+def schema_version() -> int:
+    with _connect() as db:
+        return int(db.execute("PRAGMA user_version").fetchone()[0])
+
+
 def init() -> None:
-    """Create the tables if they don't exist yet. Safe to call on every startup.
+    """Bring the database up to the latest schema. Safe to call on every startup.
+
+    Each pending migration runs in its own transaction together with the version bump, so a
+    failure leaves the database at the last fully applied version, never half-migrated.
 
     Also switches the file to write-ahead logging (WAL), which is stored in the file itself:
     readers no longer block the writer or each other, and commits are much cheaper. Under a
@@ -122,64 +194,59 @@ def init() -> None:
     """
     with _connect() as db:
         db.execute("PRAGMA journal_mode=WAL")
-        db.execute(
-            """CREATE TABLE IF NOT EXISTS messages (
-                id INTEGER PRIMARY KEY,
-                conversation_id TEXT NOT NULL,
-                role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
-                content TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )"""
-        )
-        db.execute("CREATE INDEX IF NOT EXISTS messages_by_conversation ON messages (conversation_id, id)")
-        db.execute(
-            """CREATE TABLE IF NOT EXISTS memories (
-                id INTEGER PRIMARY KEY,
-                fact TEXT NOT NULL UNIQUE,
-                created_at TEXT NOT NULL
-            )"""
-        )
-        db.execute(
-            """CREATE TABLE IF NOT EXISTS pending_actions (
-                id TEXT PRIMARY KEY,
-                conversation_id TEXT NOT NULL,
-                row_id TEXT NOT NULL,
-                title TEXT NOT NULL,
-                from_status TEXT NOT NULL,
-                to_status TEXT NOT NULL,
-                state TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )"""
-        )
-        # No question text and no conversation id: the metrics say how the system behaves,
-        # not what anyone asked, so /stats can be shown without exposing anybody's data.
-        db.execute(
-            """CREATE TABLE IF NOT EXISTS runs (
-                id INTEGER PRIMARY KEY,
-                created_at TEXT NOT NULL,
-                status TEXT NOT NULL,
-                model TEXT NOT NULL,
-                latency_ms INTEGER NOT NULL,
-                rounds INTEGER NOT NULL,
-                tool_calls INTEGER NOT NULL,
-                input_tokens INTEGER NOT NULL,
-                output_tokens INTEGER NOT NULL,
-                cached INTEGER NOT NULL
-            )"""
-        )
-        db.execute("CREATE INDEX IF NOT EXISTS runs_by_time ON runs (created_at)")
+    for version, migrate in enumerate(MIGRATIONS, start=1):
+        with _connect() as db:
+            if db.execute("PRAGMA user_version").fetchone()[0] >= version:
+                continue
+            # An explicit BEGIN: Python's sqlite3 only opens a transaction by itself before
+            # INSERT/UPDATE/DELETE, so DDL like CREATE or ALTER TABLE would commit on the spot
+            # and a failed migration would leave half its changes behind.
+            db.execute("BEGIN")
+            migrate(db)
+            db.execute(f"PRAGMA user_version = {version}")  # PRAGMA takes no ? parameters
+    with _connect() as db:
         cutoff = (datetime.now(UTC) - RUNS_RETENTION).isoformat()
         db.execute("DELETE FROM runs WHERE created_at < ?", (cutoff,))
 
 
-def add_turn(conversation_id: str, question: str, answer: str) -> None:
-    """Save a question and its answer together, in one transaction (one commit instead of two)."""
+def add_turn(conversation_id: str, question: str, answer: str, sources: list[dict] | None = None) -> None:
+    """Save a question and its answer together, in one transaction (one commit instead of two).
+
+    The answer's sources are stored with it as JSON, so a reopened chat can show its citations.
+    """
     now = _now()
     with _connect() as db:
         db.executemany(
-            "INSERT INTO messages (conversation_id, role, content, created_at) VALUES (?, ?, ?, ?)",
-            [(conversation_id, "user", question, now), (conversation_id, "assistant", answer, now)],
+            "INSERT INTO messages (conversation_id, role, content, created_at, sources) VALUES (?, ?, ?, ?, ?)",
+            [(conversation_id, "user", question, now, None),
+             (conversation_id, "assistant", answer, now, json.dumps(sources) if sources else None)],
         )
+
+
+def conversation(conversation_id: str, limit: int = 200) -> list[dict]:
+    """The messages of one chat, oldest first, for showing it again: [{role, content, sources}]."""
+    with _connect() as db:
+        rows = db.execute(
+            "SELECT role, content, sources FROM messages WHERE conversation_id = ? ORDER BY id LIMIT ?",
+            (conversation_id, limit),
+        ).fetchall()
+    return [{"role": role, "content": content, "sources": json.loads(sources) if sources else []}
+            for role, content, sources in rows]
+
+
+def recent_conversations(limit: int = 20) -> list[dict]:
+    """The latest chats, newest first, each titled by its first question: [{id, title, updated_at, turns}]."""
+    with _connect() as db:
+        rows = db.execute(
+            """SELECT conversation_id,
+                      (SELECT content FROM messages first WHERE first.conversation_id = m.conversation_id
+                       AND first.role = 'user' ORDER BY first.id LIMIT 1),
+                      MAX(created_at), SUM(role = 'user')
+               FROM messages m GROUP BY conversation_id ORDER BY MAX(id) DESC LIMIT ?""",
+            (limit,),
+        ).fetchall()
+    return [{"id": cid, "title": (title or "")[:80], "updated_at": updated, "turns": turns}
+            for cid, title, updated, turns in rows]
 
 
 def add_message(conversation_id: str, role: str, content: str) -> None:

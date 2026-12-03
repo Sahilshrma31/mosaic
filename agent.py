@@ -707,7 +707,7 @@ async def _answer(
             log.warning("model %s out of free-tier quota (429), trying the next model", model)
         else:
             if conversation_id:
-                await memory.write(memory.add_turn, conversation_id, question, reply.answer)
+                await memory.write(memory.add_turn, conversation_id, question, reply.answer, reply.sources)
             return reply
         if i + 1 < len(MODELS):
             await _emit(on_event, {"type": "retry"})
