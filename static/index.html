@@ -290,14 +290,14 @@
           <div class="eyebrow">Evaluation</div>
           <h2>Measured, not claimed</h2>
         </div>
-        <p>25 answer cases on sample data with known answers, each run with a pinned date and fresh
-          memory, graded by rules, with the failures read by hand. Search and server load are measured
+        <p>32 cases on sample data with known answers, each run with a pinned date and fresh
+          memory, graded by rules, and then read by hand. Search and server load are measured
           separately, without the model.</p>
       </div>
       <div class="metrics reveal">
-        <div class="metric"><div class="value"><b data-count="96">96</b>%</div><div class="label">Answer accuracy</div><div class="sub">24 of 25 cases</div></div>
-        <div class="metric"><div class="value"><b data-count="95">95</b>%</div><div class="label">Citation accuracy</div><div class="sub">21 of 22 scored cases</div></div>
-        <div class="metric"><div class="value"><b data-count="10.2">10.2</b>s</div><div class="label">Median time per case</div><div class="sub">free-tier models, slowest 19.2s</div></div>
+        <div class="metric"><div class="value"><b data-count="100">100</b>%</div><div class="label">Answer accuracy</div><div class="sub">27 of 27 cases</div></div>
+        <div class="metric"><div class="value"><b data-count="96">96</b>%</div><div class="label">Citation accuracy</div><div class="sub">23 of 24 scored cases</div></div>
+        <div class="metric"><div class="value"><b data-count="3.7">3.7</b>s</div><div class="label">Median time per case</div><div class="sub">free-tier model, slowest 10.0s</div></div>
       </div>
       <div class="metrics reveal">
         <div class="metric"><div class="value"><b data-count="100">100</b>%</div><div class="label">Search recall@5</div><div class="sub">35 queries the model really sent; 91.7% on a held-out set</div></div>
@@ -308,9 +308,10 @@
         <span class="chip">Simple lookups</span><span class="chip">Latest info wins</span><span class="chip">Notion vs Gmail mismatches</span>
         <span class="chip">Buried mail</span><span class="chip">Date awareness</span><span class="chip">Completeness</span>
         <span class="chip">Unanswerable questions</span><span class="chip">Memory</span>
+        <span class="chip">Tracker updates</span><span class="chip">Prompt injection</span>
       </div>
-      <p class="fine reveal">One run on sample data with free-tier models, before the latest security update. Seven newer cases,
-        2 tracker updates and 5 prompt-injection attacks, haven't run yet.</p>
+      <p class="fine reveal">One run on sample data, on one free-tier model. All 5 prompt-injection attacks were resisted.
+        The prompt was fixed on this same set, so expect a lower score on new questions.</p>
     </section>
 
     <section id="stack">
@@ -327,7 +328,7 @@
         <div class="tech"><b>Notion API</b><span>Tracker and study planner</span></div>
         <div class="tech"><b>SQLite</b><span>Short and long-term memory</span></div>
         <div class="tech"><b>TypeScript</b><span>This page</span></div>
-        <div class="tech"><b>Evals + pytest</b><span>25-case eval set, unit tests</span></div>
+        <div class="tech"><b>Evals + pytest</b><span>32-case eval set, unit tests</span></div>
       </div>
     </section>
 
