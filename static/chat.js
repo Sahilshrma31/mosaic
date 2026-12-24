@@ -11,8 +11,27 @@ const input = byId("question");
 const sendButton = byId("send");
 const welcomeTemplate = byId("welcome-template");
 // One id per conversation. Every question sends it, so the server can load this chat's
-// earlier turns (short-term memory). "New chat" and reloading the page start a fresh one.
-let conversationId = crypto.randomUUID();
+// earlier turns (short-term memory). It's kept in localStorage, so a reload reopens the same
+// chat; "New chat" starts a fresh one. Storage can be unavailable (private mode, blocked
+// cookies), so every access is guarded and the chat simply isn't restored then.
+const CHAT_KEY = "mosaic.conversation";
+function savedChatId() {
+    try {
+        return localStorage.getItem(CHAT_KEY);
+    }
+    catch {
+        return null;
+    }
+}
+function rememberChat(id) {
+    try {
+        localStorage.setItem(CHAT_KEY, id);
+    }
+    catch {
+        /* storage blocked: the chat just won't survive a reload */
+    }
+}
+let conversationId = savedChatId() ?? crypto.randomUUID();
 let busy = false; // one question at a time
 let controller = null; // aborts the running question (Stop, New chat)
 const asked = []; // questions of this chat, so follow-up chips don't repeat them
@@ -528,8 +547,10 @@ form.addEventListener("submit", async (event) => {
             body.append(renderToolbar(data, trace), trace);
         }
         showRelated();
-        if (showMemory)
+        if (showMemory) {
             void loadMemories(); // the answer may have saved a new fact
+            void loadRecentChats();
+        }
     }
     catch (error) {
         const stopped = error instanceof DOMException && error.name === "AbortError";
@@ -571,15 +592,76 @@ function showWelcome() {
 }
 // "New chat": stop anything running, forget this chat's id (the server keeps its history, but
 // the next question starts a new conversation with no earlier turns), and show the welcome.
-byId("new-chat").addEventListener("click", () => {
+function startNewChat() {
     controller?.abort();
     conversationId = crypto.randomUUID();
+    rememberChat(conversationId);
     asked.length = 0;
     showWelcome();
     input.value = "";
     autoGrow();
+    if (showMemory)
+        void loadRecentChats();
+}
+byId("new-chat").addEventListener("click", () => {
+    startNewChat();
     input.focus();
 });
+/**
+ * Show a saved chat again: its questions and answers, with each answer's citations and source
+ * cards. The live steps, toolbar and approval cards aren't stored, so they don't come back.
+ * Returns false if the server doesn't know the chat (never asked anything, or a fresh database).
+ */
+async function openChat(id, onlyIfIdle = false) {
+    const response = await fetch(`/conversations/${encodeURIComponent(id)}`).catch(() => null);
+    if (!response?.ok)
+        return false;
+    const stored = await response.json();
+    // The restore on page load is skipped if the student already asked something meanwhile;
+    // a click on a recent chat is a deliberate switch, so it stops the running question.
+    if (onlyIfIdle && (busy || asked.length))
+        return false;
+    controller?.abort();
+    conversationId = id;
+    rememberChat(id);
+    asked.length = 0;
+    messages.replaceChildren();
+    for (const message of stored) {
+        if (message.role === "user") {
+            asked.push(message.content);
+            addUserMessage(message.content);
+        }
+        else {
+            const { body } = addReply();
+            body.append(renderAnswer(message.content, new Map(message.sources.map((source) => [source.n, source]))));
+            if (message.sources.length)
+                body.append(renderSources(message.sources));
+        }
+    }
+    showRelated();
+    if (showMemory)
+        void loadRecentChats();
+    return true;
+}
+/** The side panel's "Recent chats" (live data outside the demo), the current one marked. */
+async function loadRecentChats() {
+    const response = await fetch("/conversations").catch(() => null);
+    if (!response?.ok)
+        return;
+    const chats = await response.json();
+    const list = byId("recent-list");
+    list.replaceChildren();
+    for (const chat of chats) {
+        const button = el("button", `recent-chat${chat.id === conversationId ? " current" : ""}`);
+        button.type = "button";
+        button.append(el("span", "", chat.title || "Untitled chat"), el("small", "", `${chat.turns} question${chat.turns === 1 ? "" : "s"}`));
+        button.addEventListener("click", () => void openChat(chat.id));
+        const item = el("li");
+        item.append(button);
+        list.append(item);
+    }
+    byId("recent-section").hidden = chats.length === 0;
+}
 /** The long-term facts, each with a button to forget it (DELETE /memories/{id}). */
 async function loadMemories() {
     const response = await fetch("/memories");
@@ -637,16 +719,22 @@ async function showDataSource() {
     showMemory = config.data === "live" && !config.demo;
     byId("memory-section").hidden = !showMemory;
     if (showMemory)
-        await loadMemories();
+        await Promise.all([loadMemories(), loadRecentChats()]);
 }
 setBusy(false);
 showWelcome();
 showDataSource().catch(() => { }); // the chat works without it; only the description is missing
-// A question passed in the link (the landing page's examples open /chat?q=...) is asked right
-// away. It's removed from the address bar first, so reloading the page doesn't ask it again.
+// A question passed in the link (the landing page's examples open /chat?q=...) starts a new chat
+// and is asked right away. It's removed from the address bar first, so a reload doesn't ask it
+// again. Without one, the last chat of this browser is reopened, if the server still has it.
 const linkedQuestion = new URLSearchParams(location.search).get("q");
 if (linkedQuestion) {
     history.replaceState(null, "", location.pathname);
+    startNewChat();
     submitQuestion(linkedQuestion);
+}
+else {
+    rememberChat(conversationId);
+    void openChat(conversationId, true);
 }
 export {};

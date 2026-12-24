@@ -235,6 +235,15 @@ body.app { height: 100vh; height: 100dvh; display: flex; flex-direction: column;
 .catches li { display: flex; flex-direction: column; gap: 2px; font-size: 14px; }
 .catches b { font-weight: 500; color: var(--text); }
 .catches span { color: var(--muted); font-size: 13px; line-height: 1.5; }
+.recent-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.recent-chat {
+  width: 100%; display: flex; flex-direction: column; gap: 2px; text-align: left; font: inherit; font-size: 13.5px;
+  color: var(--text); background: transparent; border: 1px solid transparent; border-radius: 10px; padding: 8px 10px; cursor: pointer;
+}
+.recent-chat span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent-chat small { font-size: 12px; color: var(--faint); }
+.recent-chat:hover { background: var(--panel); border-color: var(--border); }
+.recent-chat.current { background: var(--panel); border-color: var(--border); font-weight: 500; }
 .memory-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .memory-list li { display: flex; align-items: flex-start; gap: 8px; font-size: 13.5px; line-height: 1.45; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 8px 8px 8px 12px; }
 .memory-list li span { flex: 1; min-width: 0; }

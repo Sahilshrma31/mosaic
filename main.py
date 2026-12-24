@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
@@ -365,7 +366,7 @@ async def _ask(request: "ChatRequest", on_event=None) -> AgentReply:
     if key and (hit := answer_cache.cache.get(key)):
         started = time.perf_counter()
         if request.conversation_id:
-            await memory.write(memory.add_turn, request.conversation_id, request.question, hit.answer)
+            await memory.write(memory.add_turn, request.conversation_id, request.question, hit.answer, hit.sources)
         reply = replace(hit, cached=True, elapsed_ms=round((time.perf_counter() - started) * 1000))
         await memory.write(memory.record_run, status="ok", model=reply.model, latency_ms=reply.elapsed_ms, cached=True)
         log.info("answered from cache", extra={"fields": {"cached": True}})
@@ -486,6 +487,43 @@ def forget(fact_id: int):
     if not memory.forget(fact_id):
         raise HTTPException(status_code=404, detail="No such memory.")
     answer_cache.cache.clear()  # cached answers were built with the old facts
+
+
+class ConversationMessage(BaseModel):
+    role: str  # user or assistant
+    content: str
+    sources: list[Source] = []
+
+
+class ConversationSummary(BaseModel):
+    id: str
+    title: str  # the chat's first question
+    updated_at: str
+    turns: int
+
+
+# A chat id from the page: crypto.randomUUID(), so letters, digits and dashes.
+CONVERSATION_ID = PathParam(..., pattern=r"^[A-Za-z0-9_-]{1,64}$")
+
+
+@app.get("/conversations/{conversation_id}", response_model=list[ConversationMessage])
+def get_conversation(conversation_id: str = CONVERSATION_ID):
+    """One chat's messages, so the page can show it again after a reload.
+
+    Open in the demo too: a chat id is a random UUID that only its own browser knows, which
+    makes it the key to that one chat and nothing else (there's no way to list other ids).
+    """
+    messages = memory.conversation(conversation_id)
+    if not messages:
+        raise HTTPException(status_code=404, detail="No such conversation.")
+    return messages
+
+
+@app.get("/conversations", response_model=list[ConversationSummary], dependencies=[Depends(_no_memory_in_demo)])
+def list_conversations():
+    """The latest chats, for the side panel. Hidden in the demo, where it would show every
+    visitor's questions to every other visitor."""
+    return memory.recent_conversations()
 
 
 @app.get("/stats")

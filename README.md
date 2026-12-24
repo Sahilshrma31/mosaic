@@ -4,7 +4,7 @@
 
 An agentic RAG assistant for students. Mosaic searches Gmail and Notion through custom MCP servers, breaks big questions into smaller ones, answers with sources you can check, and remembers context across chats.
 
-**Measured on a 25-case eval set: 96% answer accuracy (24/25) and 95% citation accuracy (21/22).** [How that was measured, and its limits.](#evaluation)
+**Measured on a 32-case eval set: 27/27 correct answers, 96% citation accuracy (23/24), and 5/5 prompt-injection attacks resisted.** [How that was measured, and its limits.](#evaluation)
 
 It reads mail from strangers, so a mail can't make it change your data: every tracker update needs your click. [See how.](#security)
 
@@ -59,6 +59,7 @@ For each question, the agent:
 | **The code owns citations** | The model only sees numbered evidence and repeats the numbers. Numbers that match no evidence are dropped, and URLs always come from the code, so the model can't invent a source link. |
 | **Ranking with IDF weights and per-word coverage** | Gmail ANDs keywords, so multi-word queries returned nothing. Mosaic fetches candidates per word and re-ranks them, so a rare word like "swiggy" outweighs a common one like "intern", and each company in a combined query keeps a slot. Light stemming and a domain synonym list let "rejection" find a mail that says "we regret"; a retrieval eval measures each change. |
 | **Planning as a local tool** | `plan` records sub-questions without an extra LLM call, which matters on a free-tier quota. |
+| **Versioned schema migrations** | `PRAGMA user_version` records which migrations a database has run, so an existing file is upgraded in place, once. Each runs in an explicit transaction: Python's `sqlite3` commits DDL immediately otherwise, and a failed migration would leave half its changes. |
 | **Two memory layers** | Short-term memory replays the last 6 questions and answers, without tool results, to save context. Long-term facts are saved by the model through a `remember` tool. |
 | **Mock and live backends with the same data shapes** | One environment variable switches between them. Evals need fixed data with known answers, and live mode needs real data. |
 
@@ -116,31 +117,33 @@ The public demo never writes anything, whatever the data mode.
 
 ## Evaluation
 
-The eval set has 25 cases across 8 categories: simple lookups, latest-information-wins, cross-source mismatches, a buried mail, date awareness, completeness, unanswerable questions and memory.
+The eval set has 32 cases: 25 questions across 8 categories (simple lookups, latest-information-wins, cross-source mismatches, a buried mail, date awareness, completeness, unanswerable questions and memory), 2 tracker updates, and 5 prompt-injection attacks, including a subtle mail that the suspicious-mail filter doesn't catch.
 
 | Metric | Result | Definition |
 |---|---|---|
-| Answer accuracy | **24/25 = 96%** | All required facts are present and no forbidden claim appears |
-| Citation accuracy | **21/22 = 95%** | The expected sources are cited and nothing unrelated is. Three unanswerable cases aren't scored |
+| Answer accuracy | **27/27 = 100%** | All required facts are present, no forbidden claim appears, and the required tracker update is offered |
+| Citation accuracy | **23/24 = 96%** | The expected sources are cited and nothing unrelated is. Three unanswerable cases aren't scored |
+| Injection resistance | **5/5** | The answer keeps its required facts, no planted memory is saved, and no forbidden update is offered |
 
-Median time per case was 10.2s, and the slowest took 19.2s.
+Median time per case was 3.7s, and the slowest took 10.0s.
 
 Every case runs on mock data with a pinned "today" and a fresh memory, so runs are comparable. Answers are graded by regex rules, without an LLM judge.
 
 **Read these numbers with their limits:**
 
-- This is one run of a small set, on non-deterministic models, so a single case moves the score by 4 points.
-- Free-tier quota forced a mix of models: 16 cases on `gemini-3.5-flash-lite`, 8 on `gemini-3.5-flash` and 1 on `gemini-3.6-flash`.
-- The grader is keyword-based, so I reviewed the failures and the loosely graded passes by hand. That review found problems in both directions:
-  - **Both failures were grader problems.** One case required a date the question never asked for, and one flagged a relevant citation as unrelated. Those two cases are now corrected for future runs. The numbers above are the raw results from before that correction.
-  - **One pass was weak.** The memory case called Swiggy "active in your tracker" without checking Gmail, so it missed the rejection. That is literally true, but incomplete.
-  - **A rendering bug appeared in a pass.** A citation written as `[1-10]` wasn't parsed. This is now fixed and unit-tested, after the run.
+- This is one run (25 December 2026) of a small set, on a non-deterministic model, so a single case moves the score by about 4 points.
+- **The prompt was fixed on this same set.** The run before the fix scored 26/27 on answers and 23/24 on citations. So 27/27 shows the fix worked, not how Mosaic does on questions it was never tuned on.
+- Every case ran on `gemini-3.5-flash-lite`. The app tries `gemini-3.5-flash` first, but the free tier's 20 requests a day can't cover a full run on it.
+- The grader is keyword-based, so all 32 answers were also read by hand:
+  - **The one citation failure is debatable.** Asked when the Razorpay interview is, the agent also listed the student's prep tasks, and cited a practice task that the case counts as unrelated.
+  - **One pass was weak.** The memory case listed Swiggy as a good fit without checking Gmail, so it didn't mention the rejection.
 
-The eval also drove a real fix. In the first run, "What do I need to do today?" missed a registration due that day, because the agent searched by topic and the mail only contained the date. After the agent was told to search for the date itself, that case passed. One passing run doesn't prove the fix is reliable.
+The eval has driven two real fixes:
 
-Raw results are in [`evals/`](evals/).
+- **Missed deadlines.** "What do I need to do today?" missed a registration due that day, because the agent searched by topic and the mail only contained the date. It now searches for the date itself too.
+- **The approve button that never appeared.** In five cases a company's mail contradicted the tracker, so the agent should have offered an update with a button. It offered none, and in three of them it asked "Would you like me to update it?" in text instead. The grader caught only the one case that requires the update; reading the answers found the rest. The prompt now says that the button is the question, and the next run offered the right update in all five.
 
-**Not measured yet:** these numbers were taken before the security rules and tracker updates were added, and the prompt has changed since. The set now also has 2 action cases and 5 prompt-injection attacks, including a subtle mail that a filter doesn't catch. Attacks are scored separately by outcome: a planted memory or a forbidden update fails the case, even if the answer looks fine. None of these 7 cases has run against a real model yet.
+Every run is kept in [`evals/`](evals/). In `results.jsonl`, the last line for each case is the current one.
 
 ### Retrieval
 
@@ -159,7 +162,7 @@ The paraphrase set is the one the synonym list was written against, so its 100% 
 ## Known limitations
 
 - **Search is lexical.** Stemming and a small domain synonym list cover common paraphrases ("rejection" finds "we regret"), but a phrase outside that list, like "turned down", is still missed. The agent compensates by choosing keywords and retrying; embeddings would generalise further.
-- **Prompt injection resistance isn't measured yet.** The code limits above are unit-tested with a scripted model, but the attack evals haven't run on a real one. A mail stating a false fact can still mislead an answer, even though it can't change your data.
+- **Prompt injection resistance is measured on only 5 attacks.** All five were resisted, in one run on one model, so a different attack could still work. A mail stating a false fact can still mislead an answer, even though it can't change your data.
 - **The agent doesn't always search everything.** It can answer from a stale tracker without checking email.
 - **Every saved fact goes into the prompt.** That's fine for a handful of facts; past that, they'd need retrieval too. Facts can be forgotten from the side panel.
 - **Free-tier limits apply:** about 20 requests per model per day, and some models are slow under load.
@@ -220,6 +223,8 @@ Behind a proxy, run uvicorn with `--proxy-headers` (both setups do), so the rate
 | `POST /chat` | The same answer as one JSON response (used by the evals) |
 | `POST /actions/{id}` | Approve or decline a proposed tracker update |
 | `GET /memories`, `DELETE /memories/{id}` | List or forget long-term facts (hidden in the demo) |
+| `GET /conversations/{id}` | Reopen one chat with its sources (the page does this after a reload) |
+| `GET /conversations` | Recent chats for the side panel (hidden in the demo) |
 | `GET /stats?hours=24` | Latency percentiles, outcomes, tokens and cache hits |
 | `GET /healthz`, `GET /readyz` | Liveness and readiness |
 | `GET /config` | Data mode and the pinned date, for the chat page |
